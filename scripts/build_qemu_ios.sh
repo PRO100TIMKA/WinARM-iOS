@@ -42,7 +42,7 @@ copy_private_headers() {
   echo "[sysroot] Copying IOKit/OSTypes headers from macOS SDK..."
   cp -r "$MACOS_SDK/System/Library/Frameworks/IOKit.framework/Headers" "$PREFIX/include/IOKit"
   rm -f "$PREFIX/include/IOKit/storage/IOMedia.h"
-  find "$PREFIX/include/IOKit" -type f -exec sed -i '' \
+  find "$PREFIX/include/IOKit" -type f -exec env LC_ALL=C sed -i '' \
     -e 's/#if KERNEL_USER32/#if 0/g' \
     -e 's/#if !KERNEL_USER32/#if 1/g' \
     -e 's/#if KERNEL/#if 0/g' \
