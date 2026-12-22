@@ -166,6 +166,11 @@ jobs:
             archive && \
           mkdir -p Payload && \
           COPYFILE_DISABLE=1 ditto "build/${APP_NAME}.xcarchive/Products/Applications/${APP_NAME}.app" "Payload/${APP_NAME}.app" && \
+          mkdir -p "Payload/${APP_NAME}.app/Frameworks" "Payload/${APP_NAME}.app/Firmware" && \
+          cp -f "Sysroot/lib/"*.dylib "Payload/${APP_NAME}.app/Frameworks/" && \
+          chmod 755 "Payload/${APP_NAME}.app/Frameworks/"*.dylib && \
+          cp -f "Sysroot/firmware/"* "Payload/${APP_NAME}.app/Firmware/" && \
+          plutil -p "Payload/${APP_NAME}.app/Info.plist" | head -n 40 && \
           xattr -cr "Payload/${APP_NAME}.app" && \
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
             find "Payload/${APP_NAME}.app/Frameworks" -maxdepth 1 \( -name "*.dylib" -o -name "*.framework" \) -exec codesign -f -s - {} \;
@@ -175,6 +180,8 @@ jobs:
           COPYFILE_DISABLE=1 zip -qry "${APP_NAME}.ipa" Payload
           ls -lh "${APP_NAME}.ipa"
           shasum -a 256 "${APP_NAME}.ipa"
+          echo "=== IPA bundle verification ==="
+          unzip -l "${APP_NAME}.ipa" | grep -E "Info\.plist|Frameworks/|Firmware/|WinARM$" || true
 
       - name: Upload WinARM.ipa artifact
         uses: actions/upload-artifact@v4

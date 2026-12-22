@@ -55,24 +55,5 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: WebKit.framework
-    postBuildScripts:
-      - name: Embed QEMU Frameworks & EDK2 Firmware
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          SYSROOT="${PROJECT_DIR}/Sysroot"
-          APP_DIR="${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
-          if [ -d "${SYSROOT}/lib" ] && ls "${SYSROOT}/lib"/*.dylib >/dev/null 2>&1; then
-            mkdir -p "${APP_DIR}/Frameworks"
-            cp -f "${SYSROOT}/lib/"*.dylib "${APP_DIR}/Frameworks/"
-            echo "Embedded $(ls -1 "${SYSROOT}/lib"/*.dylib | wc -l) dylib(s) into Frameworks/"
-          else
-            echo "WARNING: No QEMU dylibs found in ${SYSROOT}/lib"
-          fi
-          if [ -d "${SYSROOT}/firmware" ] && ls "${SYSROOT}/firmware"/* >/dev/null 2>&1; then
-            mkdir -p "${APP_DIR}/Firmware"
-            cp -f "${SYSROOT}/firmware/"* "${APP_DIR}/Firmware/"
-            echo "Embedded EDK2 firmware into Firmware/"
-          fi
     scheme:
       testTargets: []
