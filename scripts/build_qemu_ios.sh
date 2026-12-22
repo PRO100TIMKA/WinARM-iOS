@@ -525,6 +525,7 @@ EOF
         echo "[3D] Building DXMT (libdxmt-native.dylib: D3D11 -> Metal) for iOS arm64..."
         DXMT_DIR="$WORK_DIR/dxmt"
         clone_checkout "$DXMT_REPO" "$DXMT_COMMIT" "$DXMT_DIR"
+        git -C "$DXMT_DIR" submodule update --init --recursive --depth=1 || git -C "$DXMT_DIR" submodule update --init --recursive
         rm -rf "$DXMT_DIR/_build"
         meson setup "$DXMT_DIR/_build" "$DXMT_DIR" --prefix="$PREFIX" --buildtype=release \
           --cross-file "$CROSS_DARWIN" \
