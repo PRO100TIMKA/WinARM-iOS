@@ -96,6 +96,17 @@ def main() -> None:
         "    }",
     )
 
+    # Export all winarm_* symbols via utmapp/qemu's real ld64 export list (system/qemu.symbols -> system/qemu-ld64.symbols)
+    sys_syms = qemu_dir / "system/qemu.symbols"
+    if sys_syms.exists():
+        stxt = sys_syms.read_text(encoding="utf-8")
+        if "winarm_set_callbacks" not in stxt:
+            add_block = '  winarm_set_callbacks;\n  winarm_bridge_version;\n  winarm_init_gl_display;\n  winarm_attach_console;\n  winarm_detach_console;\n  winarm_gl_frame_done;\n  winarm_gl_set_paused;\n  winarm_set_refresh_hz;\n  winarm_send_key_qcode;\n  winarm_send_mouse_abs;\n  winarm_send_mouse_rel;\n  winarm_send_mouse_btn;\n  winarm_send_scroll;\n  winarm_request_powerdown;\n  winarm_request_reset;\n  winarm_request_quit;\n  winarm_send_hmp_async;\n  winarm_audio_dispatch;\n  winarm_audio_force_link;\n'
+            sys_syms.write_text(stxt.replace("};", add_block + "};", 1), encoding="utf-8")
+            print(f"[patch] Exported 19 winarm_* symbols in {sys_syms}")
+    else:
+        raise RuntimeError(f"[patch] Missing {sys_syms} — cannot export winarm_* symbols!")
+
     # Ensure shared library exports all winarm_* symbols even when link maps apply.
     syms = qemu_dir / "qemu-system.syms"
     if syms.exists():
