@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Deterministically wire WinARM's Display/Input/Audio bridge into QEMU 10.0.12."""
+import pathlib
+import shutil
+import sys
+
+
+def replace_once(path: pathlib.Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if new in text:
+        print(f"[patch] Already patched: {path}")
+        return
+    if old not in text:
+        raise RuntimeError(f"[patch] Anchor not found in {path}:\n{old!r}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    print(f"[patch] Patched: {path}")
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        sys.exit("Usage: apply_winarm_patch.py <qemu_src_dir> <native_patches_dir>")
+    qemu_dir = pathlib.Path(sys.argv[1]).resolve()
+    patches_dir = pathlib.Path(sys.argv[2]).resolve()
+
+    shutil.copy2(patches_dir / "winarm_bridge.h", qemu_dir / "include/ui/winarm_bridge.h")
+    shutil.copy2(patches_dir / "winarm_bridge.c", qemu_dir / "ui/winarm_bridge.c")
+    shutil.copy2(patches_dir / "winarmaudio.c", qemu_dir / "audio/winarmaudio.c")
+
+    replace_once(
+        qemu_dir / "ui/meson.build",
+        "  'ui-qmp-cmds.c',\n  'util.c',\n))",
+        "  'ui-qmp-cmds.c',\n  'util.c',\n  'winarm_bridge.c',\n))",
+    )
+
+    replace_once(
+        qemu_dir / "audio/meson.build",
+        "  'wavaudio.c',\n  'wavcapture.c',\n))",
+        "  'wavaudio.c',\n  'wavcapture.c',\n  'winarmaudio.c',\n))",
+    )
+
+    replace_once(
+        qemu_dir / "qapi/audio.json",
+        "            'wav' ] }",
+        "            'wav',\n            'winarmaudio' ] }",
+    )
+
+    replace_once(
+        qemu_dir / "qapi/audio.json",
+        "    'wav':       'AudiodevWavOptions' } }",
+        "    'wav':         'AudiodevWavOptions',\n    'winarmaudio': 'AudiodevGenericOptions' } }",
+    )
+
+    # Ensure shared library exports all winarm_* symbols even when link maps apply.
+    syms = qemu_dir / "qemu-system.syms"
+    if syms.exists():
+        txt = syms.read_text(encoding="utf-8")
+        if "winarm_*" not in txt:
+            syms.write_text(txt.replace("};", "  winarm_*;\n};", 1), encoding="utf-8")
+            print(f"[patch] Exported winarm_* in {syms}")
+
+    print("[patch] WinARM bridge successfully integrated into QEMU.")
+
+
+if __name__ == "__main__":
+    main()

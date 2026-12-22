@@ -1,0 +1,96 @@
+#ifndef WINARM_BRIDGE_H
+#define WINARM_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum WinARMMouseButton {
+    WINARM_BTN_LEFT = 0,
+    WINARM_BTN_MIDDLE = 1,
+    WINARM_BTN_RIGHT = 2,
+    WINARM_BTN_WHEEL_UP = 3,
+    WINARM_BTN_WHEEL_DOWN = 4,
+    WINARM_BTN_SIDE = 5,
+    WINARM_BTN_EXTRA = 6,
+} WinARMMouseButton;
+
+typedef struct WinARMCallbacks {
+    void *ctx;
+    /* Called on QEMU main thread when framebuffer dimensions or format change. */
+    void (*on_display_switch)(void *ctx, int width, int height);
+    /* Called on QEMU main thread with BGRA8888 pixels (bytes_per_row = stride). */
+    void (*on_display_update)(void *ctx,
+                              const uint8_t *bgra_data,
+                              int full_width,
+                              int full_height,
+                              int stride,
+                              int x, int y, int w, int h);
+    /* Called when guest cursor image changes (BGRA/ARGB 32-bit pixels). */
+    void (*on_cursor_define)(void *ctx,
+                             const uint32_t *argb_data,
+                             int width, int height,
+                             int hot_x, int hot_y);
+    /* Called when guest cursor position or visibility changes. */
+    void (*on_cursor_move)(void *ctx, int x, int y, bool visible);
+    /* Called with interleaved PCM samples from winarmaudio driver. */
+    void (*on_audio_pcm)(void *ctx,
+                         const void *data,
+                         size_t num_bytes,
+                         int sample_rate,
+                         int channels,
+                         int bits_per_sample,
+                         bool is_float,
+                         bool is_signed);
+    /* Called for HMP command responses or runtime messages. */
+    void (*on_hmp_response)(void *ctx, uint64_t request_id, const char *text);
+    /* Called when QEMU finishes shutdown / reset state changes. */
+    void (*on_state_log)(void *ctx, const char *message);
+} WinARMCallbacks;
+
+/* Host-side registration (safe before qemu_init). */
+void winarm_set_callbacks(const WinARMCallbacks *cb);
+
+/* Attach DisplayChangeListener + BH input queue after qemu_init, before qemu_main_loop. */
+int winarm_attach_console(int target_fps);
+
+/* Detach DisplayChangeListener before qemu_cleanup. */
+void winarm_detach_console(void);
+
+/* Update display refresh interval dynamically (e.g. 60 or 120 Hz). */
+void winarm_set_refresh_hz(int target_fps);
+
+/* Thread-safe input API (callable from UI/touch/GameController threads). */
+void winarm_send_key_qcode(int qcode, bool down);
+void winarm_send_mouse_abs(int x, int y, int width, int height);
+void winarm_send_mouse_rel(int dx, int dy);
+void winarm_send_mouse_btn(int button, bool down);
+void winarm_send_scroll(int vertical_delta);
+
+/* Thread-safe power / control API. */
+void winarm_request_powerdown(void);
+void winarm_request_reset(void);
+void winarm_request_quit(void);
+void winarm_send_hmp_async(uint64_t request_id, const char *command);
+
+/* Internal hook used by audio/winarmaudio.c. */
+void winarm_audio_dispatch(const void *data,
+                           size_t num_bytes,
+                           int sample_rate,
+                           int channels,
+                           int bits_per_sample,
+                           bool is_float,
+                           bool is_signed);
+
+/* Query bridge ABI version (returns 1). */
+int winarm_bridge_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WINARM_BRIDGE_H */

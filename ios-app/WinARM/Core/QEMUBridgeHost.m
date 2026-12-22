@@ -1,0 +1,341 @@
+#import "QEMUBridgeHost.h"
+#include "winarm_bridge.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef void (*fn_qemu_init)(int argc, char **argv);
+typedef int (*fn_qemu_main_loop)(void);
+typedef void (*fn_qemu_cleanup)(int status);
+typedef void (*fn_winarm_set_callbacks)(const WinARMCallbacks *cb);
+typedef int (*fn_winarm_attach_console)(int target_fps);
+typedef void (*fn_winarm_detach_console)(void);
+typedef void (*fn_winarm_set_refresh_hz)(int target_fps);
+typedef void (*fn_winarm_send_key_qcode)(int qcode, bool down);
+typedef void (*fn_winarm_send_mouse_abs)(int x, int y, int width, int height);
+typedef void (*fn_winarm_send_mouse_rel)(int dx, int dy);
+typedef void (*fn_winarm_send_mouse_btn)(int button, bool down);
+typedef void (*fn_winarm_send_scroll)(int vertical_delta);
+typedef void (*fn_winarm_request_powerdown)(void);
+typedef void (*fn_winarm_request_reset)(void);
+typedef void (*fn_winarm_request_quit)(void);
+typedef void (*fn_winarm_send_hmp_async)(uint64_t request_id, const char *command);
+typedef int (*fn_winarm_bridge_version)(void);
+
+typedef struct QEMUSymbols {
+    void *handle;
+    fn_qemu_init qemu_init;
+    fn_qemu_main_loop qemu_main_loop;
+    fn_qemu_cleanup qemu_cleanup;
+    fn_winarm_set_callbacks set_callbacks;
+    fn_winarm_attach_console attach_console;
+    fn_winarm_detach_console detach_console;
+    fn_winarm_set_refresh_hz set_refresh_hz;
+    fn_winarm_send_key_qcode send_key_qcode;
+    fn_winarm_send_mouse_abs send_mouse_abs;
+    fn_winarm_send_mouse_rel send_mouse_rel;
+    fn_winarm_send_mouse_btn send_mouse_btn;
+    fn_winarm_send_scroll send_scroll;
+    fn_winarm_request_powerdown request_powerdown;
+    fn_winarm_request_reset request_reset;
+    fn_winarm_request_quit request_quit;
+    fn_winarm_send_hmp_async send_hmp_async;
+    fn_winarm_bridge_version bridge_version;
+} QEMUSymbols;
+
+@interface WinARMQEMUBridgeHost () {
+    QEMUSymbols _sym;
+    pthread_t _vmThread;
+    BOOL _hasThread;
+    int _pendingFPS;
+    NSArray<NSString *> *_pendingArgs;
+}
+@property (nonatomic, readwrite) BOOL isLoaded;
+@property (nonatomic, readwrite) BOOL isRunning;
+@property (nonatomic, readwrite, nullable) NSString *lastLoadError;
+- (void)runVMThreadEntry;
+@end
+
+static void trampoline_display_switch(void *ctx, int width, int height) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMDisplaySwitchBlock block = host.onDisplaySwitch;
+    if (block) {
+        block(width, height);
+    }
+}
+
+static void trampoline_display_update(void *ctx, const uint8_t *bgra, int fw, int fh,
+                                      int stride, int x, int y, int w, int h) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMDisplayUpdateBlock block = host.onDisplayUpdate;
+    if (block) {
+        block(bgra, fw, fh, stride, x, y, w, h);
+    }
+}
+
+static void trampoline_cursor_define(void *ctx, const uint32_t *argb, int w, int h, int hx, int hy) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMCursorDefineBlock block = host.onCursorDefine;
+    if (block) {
+        block(argb, w, h, hx, hy);
+    }
+}
+
+static void trampoline_cursor_move(void *ctx, int x, int y, bool visible) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMCursorMoveBlock block = host.onCursorMove;
+    if (block) {
+        block(x, y, visible);
+    }
+}
+
+static void trampoline_audio_pcm(void *ctx, const void *data, size_t numBytes,
+                                 int sampleRate, int channels, int bits,
+                                 bool isFloat, bool isSigned) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMAudioPCMBlock block = host.onAudioPCM;
+    if (block) {
+        block(data, numBytes, sampleRate, channels, bits, isFloat, isSigned);
+    }
+}
+
+static void trampoline_hmp_response(void *ctx, uint64_t requestId, const char *text) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMHMPResponseBlock block = host.onHMPResponse;
+    if (block) {
+        NSString *s = text ? [NSString stringWithUTF8String:text] ?: @"" : @"";
+        block(requestId, s);
+    }
+}
+
+static void trampoline_state_log(void *ctx, const char *message) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMLogBlock block = host.onLog;
+    if (block && message) {
+        NSString *s = [NSString stringWithUTF8String:message];
+        if (s) {
+            block(s);
+        }
+    }
+}
+
+static void *qemu_pthread_trampoline(void *arg) {
+    @autoreleasepool {
+        pthread_setname_np("winarm.qemu.main");
+        WinARMQEMUBridgeHost *host = (__bridge_transfer WinARMQEMUBridgeHost *)arg;
+        [host runVMThreadEntry];
+    }
+    return NULL;
+}
+
+@implementation WinARMQEMUBridgeHost
+
+- (BOOL)loadQEMULibraryIfNeeded {
+    if (self.isLoaded) {
+        return YES;
+    }
+
+    NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath
+                        stringByAppendingPathComponent:@"libqemu-aarch64-softmmu.dylib"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:fwPath]) {
+        self.lastLoadError = [NSString stringWithFormat:@"Не найден %@", fwPath];
+        return NO;
+    }
+
+    void *h = dlopen(fwPath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *err = dlerror();
+        self.lastLoadError = [NSString stringWithFormat:@"dlopen failed: %s", err ? err : "unknown"];
+        return NO;
+    }
+
+    memset(&_sym, 0, sizeof(_sym));
+    _sym.handle = h;
+#define RESOLVE(field, symname) \
+    _sym.field = dlsym(h, symname); \
+    if (!_sym.field) { \
+        self.lastLoadError = [NSString stringWithFormat:@"Missing symbol: %s", symname]; \
+        return NO; \
+    }
+
+    RESOLVE(qemu_init, "qemu_init")
+    RESOLVE(qemu_main_loop, "qemu_main_loop")
+    RESOLVE(qemu_cleanup, "qemu_cleanup")
+    RESOLVE(set_callbacks, "winarm_set_callbacks")
+    RESOLVE(attach_console, "winarm_attach_console")
+    RESOLVE(detach_console, "winarm_detach_console")
+    RESOLVE(set_refresh_hz, "winarm_set_refresh_hz")
+    RESOLVE(send_key_qcode, "winarm_send_key_qcode")
+    RESOLVE(send_mouse_abs, "winarm_send_mouse_abs")
+    RESOLVE(send_mouse_rel, "winarm_send_mouse_rel")
+    RESOLVE(send_mouse_btn, "winarm_send_mouse_btn")
+    RESOLVE(send_scroll, "winarm_send_scroll")
+    RESOLVE(request_powerdown, "winarm_request_powerdown")
+    RESOLVE(request_reset, "winarm_request_reset")
+    RESOLVE(request_quit, "winarm_request_quit")
+    RESOLVE(send_hmp_async, "winarm_send_hmp_async")
+    RESOLVE(bridge_version, "winarm_bridge_version")
+#undef RESOLVE
+
+    int ver = _sym.bridge_version();
+    if (ver != 1) {
+        self.lastLoadError = [NSString stringWithFormat:@"Unsupported WinARM bridge ABI version %d", ver];
+        return NO;
+    }
+
+    self.isLoaded = YES;
+    self.lastLoadError = nil;
+    return YES;
+}
+
+- (BOOL)startWithArguments:(NSArray<NSString *> *)arguments
+                 targetFPS:(int)targetFPS
+                     error:(NSError **)error {
+    if (self.isRunning) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"WinARM" code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: @"ВМ уже запущена"}];
+        }
+        return NO;
+    }
+
+    if (![self loadQEMULibraryIfNeeded]) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"WinARM" code:2
+                                     userInfo:@{NSLocalizedDescriptionKey: self.lastLoadError ?: @"Ошибка загрузки QEMU"}];
+        }
+        return NO;
+    }
+
+    _pendingArgs = [arguments copy];
+    _pendingFPS = targetFPS > 0 ? targetFPS : 60;
+    self.isRunning = YES;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+    void *retainedSelf = (__bridge_retained void *)self;
+    int rc = pthread_create(&_vmThread, &attr, qemu_pthread_trampoline, retainedSelf);
+    pthread_attr_destroy(&attr);
+
+    if (rc != 0) {
+        CFRelease(retainedSelf);
+        self.isRunning = NO;
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:rc
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Не удалось создать поток QEMU"}];
+        }
+        return NO;
+    }
+    _hasThread = YES;
+    return YES;
+}
+
+- (void)runVMThreadEntry {
+    int argc = (int)_pendingArgs.count;
+    char **argv = calloc((size_t)argc + 1, sizeof(char *));
+    for (int i = 0; i < argc; i++) {
+        argv[i] = strdup(_pendingArgs[i].UTF8String);
+    }
+
+    WinARMCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.ctx = (__bridge void *)self;
+    cb.on_display_switch = trampoline_display_switch;
+    cb.on_display_update = trampoline_display_update;
+    cb.on_cursor_define = trampoline_cursor_define;
+    cb.on_cursor_move = trampoline_cursor_move;
+    cb.on_audio_pcm = trampoline_audio_pcm;
+    cb.on_hmp_response = trampoline_hmp_response;
+    cb.on_state_log = trampoline_state_log;
+    _sym.set_callbacks(&cb);
+
+    if (self.onLog) {
+        self.onLog([NSString stringWithFormat:@"Launching QEMU (%d args)...", argc]);
+    }
+
+    _sym.qemu_init(argc, argv);
+    _sym.attach_console(_pendingFPS);
+
+    int status = _sym.qemu_main_loop();
+
+    _sym.detach_console();
+    _sym.set_callbacks(NULL);
+    _sym.qemu_cleanup(status);
+
+    for (int i = 0; i < argc; i++) {
+        free(argv[i]);
+    }
+    free(argv);
+
+    self.isRunning = NO;
+    if (self.onExit) {
+        self.onExit(status);
+    }
+}
+
+- (void)setRefreshHz:(int)targetFPS {
+    if (self.isRunning && _sym.set_refresh_hz) {
+        _sym.set_refresh_hz(targetFPS);
+    }
+}
+
+- (void)sendKeyQCode:(int)qcode down:(BOOL)down {
+    if (self.isRunning && _sym.send_key_qcode) {
+        _sym.send_key_qcode(qcode, down ? true : false);
+    }
+}
+
+- (void)sendMouseAbsX:(int)x y:(int)y width:(int)width height:(int)height {
+    if (self.isRunning && _sym.send_mouse_abs) {
+        _sym.send_mouse_abs(x, y, width, height);
+    }
+}
+
+- (void)sendMouseRelDX:(int)dx dy:(int)dy {
+    if (self.isRunning && _sym.send_mouse_rel) {
+        _sym.send_mouse_rel(dx, dy);
+    }
+}
+
+- (void)sendMouseButton:(int)button down:(BOOL)down {
+    if (self.isRunning && _sym.send_mouse_btn) {
+        _sym.send_mouse_btn(button, down ? true : false);
+    }
+}
+
+- (void)sendScroll:(int)delta {
+    if (self.isRunning && _sym.send_scroll) {
+        _sym.send_scroll(delta);
+    }
+}
+
+- (void)requestPowerdown {
+    if (self.isRunning && _sym.request_powerdown) {
+        _sym.request_powerdown();
+    }
+}
+
+- (void)requestReset {
+    if (self.isRunning && _sym.request_reset) {
+        _sym.request_reset();
+    }
+}
+
+- (void)requestQuit {
+    if (self.isRunning && _sym.request_quit) {
+        _sym.request_quit();
+    }
+}
+
+- (void)sendHMPAsync:(uint64_t)requestId command:(NSString *)command {
+    if (self.isRunning && _sym.send_hmp_async && command.length > 0) {
+        _sym.send_hmp_async(requestId, command.UTF8String);
+    }
+}
+
+@end

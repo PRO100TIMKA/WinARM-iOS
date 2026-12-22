@@ -1,0 +1,42 @@
+# Build & cache artifacts
+build/
+DerivedData/
+Payload/
+Sysroot/
+sysroot-*/
+build-iOS-*/
+*.ipa
+*.xcarchive
+*.xcodeproj/
+*.xcworkspace/
+*.iso
+*.img
+*.qcow2
+*.raw
+*.fd
+*.tgz
+*.tar.xz
+*.tar.gz
+*.zip
+releases/
+
+# macOS / Xcode
+.DS_Store
+xcuserdata/
+*.xcuserdatad/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.dSYM.zip
+*.dSYM
+
+# Python / scripts
+__pycache__/
+*.pyc
+.venv/
+
+# Secrets
+*.p12
+*.mobileprovision
+*.pem
+.env
