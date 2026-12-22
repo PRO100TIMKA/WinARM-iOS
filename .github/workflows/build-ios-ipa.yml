@@ -153,39 +153,21 @@ jobs:
           </plist>
           EOF
           plutil -lint /tmp/app_entitlements.plist && \
-          if xcodebuild \
+          xcodebuild \
             -project "${PROJECT_NAME}.xcodeproj" \
             -scheme "${SCHEME_NAME}" \
             -configuration Release \
+            -sdk iphoneos \
             -destination "generic/platform=iOS" \
-            -archivePath "build/${APP_NAME}.xcarchive" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
             PRODUCT_BUNDLE_IDENTIFIER="com.winarm.emulator" \
             INFOPLIST_FILE="WinARM/Info.plist" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_ENTITLEMENTS="/tmp/app_entitlements.plist" \
-            archive; then
-            APP_SRC="build/${APP_NAME}.xcarchive/Products/Applications/${APP_NAME}.app"
-          else
-            echo "::warning::xcodebuild archive failed — inspecting xcarchive and falling back to xcodebuild build"
-            find build -maxdepth 4 2>/dev/null || true
-            xcodebuild \
-              -project "${PROJECT_NAME}.xcodeproj" \
-              -scheme "${SCHEME_NAME}" \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination "generic/platform=iOS" \
-              CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
-              PRODUCT_BUNDLE_IDENTIFIER="com.winarm.emulator" \
-              INFOPLIST_FILE="WinARM/Info.plist" \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGN_ENTITLEMENTS="/tmp/app_entitlements.plist" \
-              build
-            APP_SRC="build/Release-iphoneos/${APP_NAME}.app"
-          fi && \
+            build && \
+          APP_SRC="build/Release-iphoneos/${APP_NAME}.app" && \
           mkdir -p Payload && \
           COPYFILE_DISABLE=1 ditto "${APP_SRC}" "Payload/${APP_NAME}.app" && \
           mkdir -p "Payload/${APP_NAME}.app/Frameworks" "Payload/${APP_NAME}.app/Firmware" && \
@@ -197,6 +179,7 @@ jobs:
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
             find "Payload/${APP_NAME}.app/Frameworks" -maxdepth 1 \( -name "*.dylib" -o -name "*.framework" \) -exec codesign -f -s - {} \;
           fi && \
+          find "Payload/${APP_NAME}.app" -maxdepth 3 -name "*.metallib" -exec codesign -f -s - {} \; && \
           xattr -cr "Payload/${APP_NAME}.app" && \
           codesign -f -s - --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app" && \
           codesign -dvvv --entitlements - "Payload/${APP_NAME}.app" 2>&1 | head -n 45 && \
@@ -204,7 +187,7 @@ jobs:
           ls -lh "${APP_NAME}.ipa"
           shasum -a 256 "${APP_NAME}.ipa"
           echo "=== IPA bundle verification ==="
-          unzip -l "${APP_NAME}.ipa" | grep -E "Info\.plist|Frameworks/|Firmware/|Resources/|WinARM$" || true
+          unzip -l "${APP_NAME}.ipa" | grep -E "Info\.plist|Frameworks/|Firmware/|Resources/|metallib|WinARM$" || true
 
       - name: Upload WinARM.ipa artifact
         uses: actions/upload-artifact@v4
