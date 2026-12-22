@@ -525,7 +525,7 @@ fi
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms2"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms3"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
@@ -584,6 +584,16 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
     test -n "$QEMU_DYLIB"
     cp -f "$QEMU_DYLIB" "$PREFIX/lib/libqemu-aarch64-softmmu.dylib"
+    echo "[diag] nm -g libcommon.a.p/ui_winarm_bridge.c.o (winarm):"
+    "$NM_BIN" -g libcommon.a.p/ui_winarm_bridge.c.o 2>&1 | grep -i winarm || echo "(none)"
+    echo "[diag] nm -g libcommon.a.p/audio_winarmaudio.c.o (winarm):"
+    "$NM_BIN" -g libcommon.a.p/audio_winarmaudio.c.o 2>&1 | grep -i winarm || echo "(none)"
+    echo "[diag] build.ninja winarm refs:"
+    grep -E "winarm_set_callbacks|ui_winarm_bridge|audio_winarmaudio" build.ninja | head -n 15 || true
+    echo "[diag] nm -gU $QEMU_DYLIB (pre-stage winarm/qemu_init):"
+    "$NM_BIN" -gU "$QEMU_DYLIB" | grep -E "winarm|_qemu_init$|_qemu_main_loop$|_qemu_cleanup$" || echo "(none)"
+    echo "[diag] nm ALL $QEMU_DYLIB (winarm):"
+    "$NM_BIN" "$QEMU_DYLIB" | grep -i winarm | head -n 30 || echo "(none)"
   )
   rm -f "$PREFIX/lib/.winarm_qemu_3d_"*
   touch "$QEMU_MARKER"
@@ -690,8 +700,12 @@ fi
 
 # Strip local symbols (keeps exported symbols intact) to reduce IPA footprint
 for f in "$OUT_ROOT/lib/"*.dylib; do
-  [[ -f "$f" ]] && "$STRIP_BIN" -x "$f" || true
+  if [[ -f "$f" && "$(basename "$f")" != "libqemu-aarch64-softmmu.dylib" ]]; then
+    "$STRIP_BIN" -x "$f" || true
+  fi
 done
+echo "[diag] nm -gU staged libqemu (winarm/qemu_init):"
+"$NM_BIN" -gU "$OUT_ROOT/lib/libqemu-aarch64-softmmu.dylib" | grep -E "winarm|_qemu_init$" || echo "(none)"
 
 echo "[done] Staged 3D sysroot contents & linkage:"
 ls -lh "$OUT_ROOT/lib/" "$OUT_ROOT/Frameworks/" "$OUT_ROOT/vulkan/icd.d/" "$OUT_ROOT/firmware/"

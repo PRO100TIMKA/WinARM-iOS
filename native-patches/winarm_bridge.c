@@ -734,12 +734,12 @@ static const DisplayChangeListenerOps winarm_dcl_ops = {
 
 /* Public C ABI */
 
-int winarm_bridge_version(void)
+WINARM_API int winarm_bridge_version(void)
 {
     return 2;
 }
 
-void winarm_set_callbacks(const WinARMCallbacks *cb)
+WINARM_API void winarm_set_callbacks(const WinARMCallbacks *cb)
 {
     ensure_locks();
     qemu_mutex_lock(&g_cb_lock);
@@ -751,7 +751,7 @@ void winarm_set_callbacks(const WinARMCallbacks *cb)
     qemu_mutex_unlock(&g_cb_lock);
 }
 
-int winarm_init_gl_display(void)
+WINARM_API int winarm_init_gl_display(void)
 {
 #if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
     if (g_gl_inited) {
@@ -777,7 +777,7 @@ int winarm_init_gl_display(void)
 #endif
 }
 
-int winarm_attach_console(int target_fps)
+WINARM_API int winarm_attach_console(int target_fps)
 {
     ensure_locks();
     if (!g_drain_bh) {
@@ -818,7 +818,7 @@ int winarm_attach_console(int target_fps)
     return 0;
 }
 
-void winarm_detach_console(void)
+WINARM_API void winarm_detach_console(void)
 {
     gl_unblock_now();
     if (g_gl_unblock_timer) {
@@ -860,13 +860,13 @@ void winarm_detach_console(void)
     qemu_mutex_unlock(&g_evt_lock);
 }
 
-void winarm_gl_frame_done(void)
+WINARM_API void winarm_gl_frame_done(void)
 {
     WinARMEvent evt = { .kind = EVT_GL_FRAME_DONE };
     enqueue_event(evt);
 }
 
-void winarm_gl_set_paused(bool paused)
+WINARM_API void winarm_gl_set_paused(bool paused)
 {
     __atomic_store_n(&g_gl_paused, paused, __ATOMIC_RELEASE);
     if (paused) {
@@ -874,37 +874,37 @@ void winarm_gl_set_paused(bool paused)
     }
 }
 
-void winarm_set_refresh_hz(int target_fps)
+WINARM_API void winarm_set_refresh_hz(int target_fps)
 {
     WinARMEvent evt = { .kind = EVT_REFRESH_HZ, .a = target_fps };
     enqueue_event(evt);
 }
 
-void winarm_send_key_qcode(int qcode, bool down)
+WINARM_API void winarm_send_key_qcode(int qcode, bool down)
 {
     WinARMEvent evt = { .kind = EVT_KEY, .a = qcode, .flag = down };
     enqueue_event(evt);
 }
 
-void winarm_send_mouse_abs(int x, int y, int width, int height)
+WINARM_API void winarm_send_mouse_abs(int x, int y, int width, int height)
 {
     WinARMEvent evt = { .kind = EVT_MOUSE_ABS, .a = x, .b = y, .c = width, .d = height };
     enqueue_event(evt);
 }
 
-void winarm_send_mouse_rel(int dx, int dy)
+WINARM_API void winarm_send_mouse_rel(int dx, int dy)
 {
     WinARMEvent evt = { .kind = EVT_MOUSE_REL, .a = dx, .b = dy };
     enqueue_event(evt);
 }
 
-void winarm_send_mouse_btn(int button, bool down)
+WINARM_API void winarm_send_mouse_btn(int button, bool down)
 {
     WinARMEvent evt = { .kind = EVT_MOUSE_BTN, .a = button, .flag = down };
     enqueue_event(evt);
 }
 
-void winarm_send_scroll(int vertical_delta)
+WINARM_API void winarm_send_scroll(int vertical_delta)
 {
     if (vertical_delta == 0) {
         return;
@@ -920,25 +920,25 @@ void winarm_send_scroll(int vertical_delta)
     }
 }
 
-void winarm_request_powerdown(void)
+WINARM_API void winarm_request_powerdown(void)
 {
     WinARMEvent evt = { .kind = EVT_POWERDOWN };
     enqueue_event(evt);
 }
 
-void winarm_request_reset(void)
+WINARM_API void winarm_request_reset(void)
 {
     WinARMEvent evt = { .kind = EVT_RESET };
     enqueue_event(evt);
 }
 
-void winarm_request_quit(void)
+WINARM_API void winarm_request_quit(void)
 {
     WinARMEvent evt = { .kind = EVT_QUIT };
     enqueue_event(evt);
 }
 
-void winarm_send_hmp_async(uint64_t request_id, const char *command)
+WINARM_API void winarm_send_hmp_async(uint64_t request_id, const char *command)
 {
     if (!command) {
         return;
@@ -951,7 +951,7 @@ void winarm_send_hmp_async(uint64_t request_id, const char *command)
     enqueue_event(evt);
 }
 
-void winarm_audio_dispatch(const void *data,
+WINARM_API void winarm_audio_dispatch(const void *data,
                            size_t num_bytes,
                            int sample_rate,
                            int channels,

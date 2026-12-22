@@ -151,6 +151,10 @@ jobs:
                      _winarm_send_hmp_async _winarm_audio_dispatch _winarm_audio_force_link; do
             if ! echo "$EXPORTS" | grep -qx "$sym"; then
               echo "ERROR: Required symbol $sym is NOT exported by libqemu-aarch64-softmmu.dylib!" >&2
+              echo "=== nm ALL winarm in staged dylib ===" >&2
+              nm ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib | grep -i winarm | head -n 40 >&2 || true
+              echo "=== nm -gU head ===" >&2
+              nm -gU ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib | grep -E "qemu_init|qemu_main_loop|winarm" | head -n 40 >&2 || true
               exit 1
             fi
           done

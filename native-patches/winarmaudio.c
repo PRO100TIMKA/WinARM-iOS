@@ -98,6 +98,6 @@ type_init(register_audio_winarm);
 
 /* Referenced via -Wl,-u,_winarm_audio_force_link so Darwin ld pulls this
  * archive member out of libcommon.a and runs the type_init constructor. */
-void winarm_audio_force_link(void)
+WINARM_API void winarm_audio_force_link(void)
 {
 }
