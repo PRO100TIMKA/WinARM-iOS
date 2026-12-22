@@ -97,12 +97,12 @@ static size_t g_conv_cap = 0;
 static int g_cur_w = 0;
 static int g_cur_h = 0;
 
-static bool g_gl_inited = false;
 static bool g_gl_blocked = false;
 static bool g_gl_paused = false;
 static QEMUTimer *g_gl_unblock_timer = NULL;
 
 #if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+static bool g_gl_inited = false;
 static DisplayGLCtx g_dgc;
 static QEMUGLContext g_primary_gl_ctx = NULL;
 static QemuGLShader *g_gls = NULL;
@@ -170,6 +170,7 @@ static void gl_unblock_timer_cb(void *opaque)
     gl_unblock_now();
 }
 
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
 static void gl_arm_block(void)
 {
     if (!g_dcl_registered || !g_dcl.con) {
@@ -188,6 +189,7 @@ static void gl_arm_block(void)
                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + WINARM_GL_UNBLOCK_TIMEOUT_MS);
     }
 }
+#endif
 
 static void enqueue_event(WinARMEvent evt)
 {
@@ -574,7 +576,7 @@ static void winarm_dpy_mouse_set(DisplayChangeListener *dcl, int x, int y, bool 
 static void winarm_dpy_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
 {
     (void)dcl;
-    if (!cursor || !cursor->data || cursor->width <= 0 || cursor->height <= 0) {
+    if (!cursor || cursor->width <= 0 || cursor->height <= 0) {
         return;
     }
     WinARMCallbacks cb;

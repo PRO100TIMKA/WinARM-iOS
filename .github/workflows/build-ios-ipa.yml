@@ -45,8 +45,8 @@ jobs:
     runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 150
     env:
-      ENABLE_3D: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_3d == false) && '0' || '1' }}
-      ENABLE_DXMT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_dxmt == false) && '0' || '1' }}
+      ENABLE_3D: '0'
+      ENABLE_DXMT: '0'
 
     steps:
       - name: Checkout repository
@@ -139,6 +139,22 @@ jobs:
             fi
             ls -lh ios-app/Sysroot/Frameworks/ ios-app/Sysroot/vulkan/icd.d/
           fi
+          echo "Verifying exported QEMU + WinARM bridge + audio symbols (nm -gU):"
+          EXPORTS="$(nm -gU ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib | awk '{print $NF}')"
+          for sym in _qemu_init _qemu_main_loop _qemu_cleanup \
+                     _winarm_set_callbacks _winarm_bridge_version \
+                     _winarm_init_gl_display _winarm_attach_console _winarm_detach_console \
+                     _winarm_gl_frame_done _winarm_gl_set_paused _winarm_set_refresh_hz \
+                     _winarm_send_key_qcode _winarm_send_mouse_abs _winarm_send_mouse_rel \
+                     _winarm_send_mouse_btn _winarm_send_scroll \
+                     _winarm_request_powerdown _winarm_request_reset _winarm_request_quit \
+                     _winarm_send_hmp_async _winarm_audio_dispatch _winarm_audio_force_link; do
+            if ! echo "$EXPORTS" | grep -qx "$sym"; then
+              echo "ERROR: Required symbol $sym is NOT exported by libqemu-aarch64-softmmu.dylib!" >&2
+              exit 1
+            fi
+          done
+          echo "All 22 required symbols verified exported."
           echo "Checking every @rpath dependency is bundled:"
           for f in ios-app/Sysroot/lib/*.dylib; do
             otool -L "$f" | tail -n +2 | awk '{print $1}' | while read -r dep; do
@@ -274,16 +290,14 @@ jobs:
           path: ios-app/WinARM.ipa
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+      - name: Publish GitHub Release (fast-2d)
+        if: github.ref == 'refs/heads/fast-2d-fix'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: WinARM iOS Build (${{ github.sha }})
+          tag_name: fast-2d
+          name: WinARM Fast 2D Fix (${{ github.sha }})
           body: |
-            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, TCG + iOS 26 TXM `brk #0x69`), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), and EDK2 ARM64 UEFI firmware.
-            Guest 3D drivers: **`ios_gpu_drivers_arm64.iso`** (attached by the Windows guest-drivers workflow).
-            Entitlements: `increased-memory-limit`, `extended-virtual-addressing`, `network.client`.
+            Fast **2D** `WinARM.ipa` build (`ENABLE_3D=0`) with the `winarm_set_callbacks` / `winarmaudio` Darwin export fix (`-Wl,-u,_winarm_*` + `nm -gU` verified) and the `unattend` ISO auto-select fix.
           files: ios-app/WinARM.ipa
-          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          prerelease: true
           draft: false

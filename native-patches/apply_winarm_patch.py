@@ -59,6 +59,43 @@ def main() -> None:
         "    'wav':         'AudiodevWavOptions',\n    'winarmaudio': 'AudiodevGenericOptions' } }",
     )
 
+    # Force Darwin ld to pull ui_winarm_bridge.c.o and audio_winarmaudio.c.o out of libcommon.a
+    # into libqemu-aarch64-softmmu.dylib (otherwise dlsym("winarm_set_callbacks") fails and
+    # winarmaudio's type_init constructor never runs).
+    replace_once(
+        qemu_dir / "meson.build",
+        "    build_lib_args = {\n      'target_type': 'shared_library',\n      'install': true,\n      'dependencies': arch_deps,\n      'link_depends': [block_syms, qemu_syms],\n      'link_args': link_args,\n      'gnu_symbol_visibility': 'default'\n    }",
+        "    winarm_export_args = host_os == 'darwin' ? [\n"
+        "      '-Wl,-u,_winarm_set_callbacks',\n"
+        "      '-Wl,-u,_winarm_bridge_version',\n"
+        "      '-Wl,-u,_winarm_init_gl_display',\n"
+        "      '-Wl,-u,_winarm_attach_console',\n"
+        "      '-Wl,-u,_winarm_detach_console',\n"
+        "      '-Wl,-u,_winarm_gl_frame_done',\n"
+        "      '-Wl,-u,_winarm_gl_set_paused',\n"
+        "      '-Wl,-u,_winarm_set_refresh_hz',\n"
+        "      '-Wl,-u,_winarm_send_key_qcode',\n"
+        "      '-Wl,-u,_winarm_send_mouse_abs',\n"
+        "      '-Wl,-u,_winarm_send_mouse_rel',\n"
+        "      '-Wl,-u,_winarm_send_mouse_btn',\n"
+        "      '-Wl,-u,_winarm_send_scroll',\n"
+        "      '-Wl,-u,_winarm_request_powerdown',\n"
+        "      '-Wl,-u,_winarm_request_reset',\n"
+        "      '-Wl,-u,_winarm_request_quit',\n"
+        "      '-Wl,-u,_winarm_send_hmp_async',\n"
+        "      '-Wl,-u,_winarm_audio_dispatch',\n"
+        "      '-Wl,-u,_winarm_audio_force_link',\n"
+        "    ] : []\n"
+        "    build_lib_args = {\n"
+        "      'target_type': 'shared_library',\n"
+        "      'install': true,\n"
+        "      'dependencies': arch_deps,\n"
+        "      'link_depends': [block_syms, qemu_syms],\n"
+        "      'link_args': link_args + winarm_export_args,\n"
+        "      'gnu_symbol_visibility': 'default'\n"
+        "    }",
+    )
+
     # Ensure shared library exports all winarm_* symbols even when link maps apply.
     syms = qemu_dir / "qemu-system.syms"
     if syms.exists():
