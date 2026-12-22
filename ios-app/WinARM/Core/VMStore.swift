@@ -11,6 +11,7 @@ final class VMStore: ObservableObject {
     nonisolated static var vmsRootURL: URL { documentsURL.appendingPathComponent("VMs", isDirectory: true) }
     nonisolated static var imagesRootURL: URL { documentsURL.appendingPathComponent("Images", isDirectory: true) }
     nonisolated static var sharedRootURL: URL { documentsURL.appendingPathComponent("Shared", isDirectory: true) }
+    nonisolated static var firmwareCacheURL: URL { documentsURL.appendingPathComponent("Firmware", isDirectory: true) }
 
     init() {
         ensureDirectories()
@@ -90,17 +91,53 @@ final class VMStore: ObservableObject {
         return vm
     }
 
+    func ensureUEFICodeFD() throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: Self.firmwareCacheURL, withIntermediateDirectories: true)
+        let cached = Self.firmwareCacheURL.appendingPathComponent("edk2-aarch64-code.fd")
+        if fm.fileExists(atPath: cached.path),
+           let attrs = try? fm.attributesOfItem(atPath: cached.path),
+           let sz = attrs[.size] as? Int64, sz >= 64 * 1024 * 1024 {
+            return cached
+        }
+        if let gzURL = Self.bundledFirmwareURL(named: "edk2-aarch64-code.fd.gz") {
+            var nsErr: NSError? = nil
+            if winarm_gunzip_file(gzURL.path, cached.path, &nsErr) {
+                return cached
+            }
+            throw nsErr ?? NSError(domain: "WinARM", code: 22, userInfo: [
+                NSLocalizedDescriptionKey: "Ошибка распаковки edk2-aarch64-code.fd.gz"
+            ])
+        }
+        if let rawURL = Self.bundledFirmwareURL(named: "edk2-aarch64-code.fd") {
+            return rawURL
+        }
+        throw NSError(domain: "WinARM", code: 10, userInfo: [
+            NSLocalizedDescriptionKey: "Отсутствует прошивка edk2-aarch64-code.fd внутри бандла приложения."
+        ])
+    }
+
     func ensureEFIVars(for vm: VMConfig) throws {
         let dst = efiVarsURL(for: vm)
         let fm = FileManager.default
         if fm.fileExists(atPath: dst.path) {
             return
         }
-        if let bundled = Self.bundledFirmwareURL(named: "edk2-arm-vars.fd") {
-            let data = try Data(contentsOf: bundled)
+        var data: Data? = nil
+        if let gzURL = Self.bundledFirmwareURL(named: "edk2-arm-vars.fd.gz") {
+            let tmp = dst.appendingPathExtension("seed")
+            var nsErr: NSError? = nil
+            if winarm_gunzip_file(gzURL.path, tmp.path, &nsErr) {
+                data = try? Data(contentsOf: tmp)
+                try? fm.removeItem(at: tmp)
+            }
+        } else if let bundled = Self.bundledFirmwareURL(named: "edk2-arm-vars.fd") {
+            data = try Data(contentsOf: bundled)
+        }
+
+        if var padded = data {
             // QEMU virt pflash expects exactly 64 MiB (67,108,864 bytes) for AAVMF vars.
             let targetSize = 64 * 1024 * 1024
-            var padded = data
             if padded.count < targetSize {
                 padded.append(contentsOf: repeatElement(0, count: targetSize - padded.count))
             }

@@ -82,11 +82,7 @@ final class QEMUEngine: ObservableObject {
     }
 
     func buildArguments(for vm: VMConfig, store: VMStore, images: ImageManager, jit: JITManager) throws -> [String] {
-        guard let codeFD = VMStore.bundledFirmwareURL(named: "edk2-aarch64-code.fd") else {
-            throw NSError(domain: "WinARM", code: 10, userInfo: [
-                NSLocalizedDescriptionKey: "Отсутствует edk2-aarch64-code.fd внутри бандла приложения. Убедитесь, что сборка GitHub Actions включила Firmware/."
-            ])
-        }
+        let codeFD = try store.ensureUEFICodeFD()
         try store.ensureEFIVars(for: vm)
         let varsFD = store.efiVarsURL(for: vm)
         let diskURL = store.diskURL(for: vm)

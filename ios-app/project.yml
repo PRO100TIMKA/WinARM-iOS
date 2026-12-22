@@ -20,10 +20,6 @@ targets:
         excludes:
           - "Info.plist"
           - "WinARM.entitlements"
-          - "Resources/**"
-      - path: WinARM/Resources
-        buildPhase: resources
-        type: folder
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.winarm.emulator
@@ -42,6 +38,9 @@ targets:
         HEADER_SEARCH_PATHS:
           - $(inherited)
           - $(PROJECT_DIR)/../native-patches
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lz
         CLANG_ENABLE_MODULES: YES
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     dependencies:
