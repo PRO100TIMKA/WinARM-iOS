@@ -339,18 +339,25 @@ if [[ ! -d "$QEMU_DIR/pc-bios" ]]; then
   fi
 fi
 
-# Copy EDK2 ARM64 UEFI firmware (decompressed from pc-bios)
+# Copy EDK2 ARM64 UEFI firmware (decompressed from pc-bios, or fast-fetch from GitHub if prefix was cached)
 echo "[firmware] Extracting EDK2 ARM64 UEFI images..."
 if [[ -f "$QEMU_DIR/pc-bios/edk2-aarch64-code.fd.bz2" ]]; then
   bunzip2 -c "$QEMU_DIR/pc-bios/edk2-aarch64-code.fd.bz2" > "$OUT_ROOT/firmware/edk2-aarch64-code.fd"
   bunzip2 -c "$QEMU_DIR/pc-bios/edk2-arm-vars.fd.bz2" > "$OUT_ROOT/firmware/edk2-arm-vars.fd"
-fi
-if [[ -f "$QEMU_DIR/pc-bios/edk2-aarch64-secure-code.fd.bz2" ]]; then
-  bunzip2 -c "$QEMU_DIR/pc-bios/edk2-aarch64-secure-code.fd.bz2" > "$OUT_ROOT/firmware/edk2-aarch64-secure-code.fd"
-  bunzip2 -c "$QEMU_DIR/pc-bios/edk2-arm-secure-vars.fd.bz2" > "$OUT_ROOT/firmware/edk2-arm-secure-vars.fd"
-fi
-if [[ -f "$QEMU_DIR/pc-bios/efi-virtio.rom" ]]; then
-  cp -f "$QEMU_DIR/pc-bios/efi-virtio.rom" "$OUT_ROOT/firmware/"
+  if [[ -f "$QEMU_DIR/pc-bios/edk2-aarch64-secure-code.fd.bz2" ]]; then
+    bunzip2 -c "$QEMU_DIR/pc-bios/edk2-aarch64-secure-code.fd.bz2" > "$OUT_ROOT/firmware/edk2-aarch64-secure-code.fd"
+    bunzip2 -c "$QEMU_DIR/pc-bios/edk2-arm-secure-vars.fd.bz2" > "$OUT_ROOT/firmware/edk2-arm-secure-vars.fd"
+  fi
+  if [[ -f "$QEMU_DIR/pc-bios/efi-virtio.rom" ]]; then
+    cp -f "$QEMU_DIR/pc-bios/efi-virtio.rom" "$OUT_ROOT/firmware/"
+  fi
+elif [[ ! -f "$OUT_ROOT/firmware/edk2-aarch64-code.fd" ]]; then
+  echo "[firmware] Prefix restored from cache; fetching EDK2 firmware directly (~2 MB)..."
+  RAW_BIOS="https://raw.githubusercontent.com/utmapp/qemu/v10.0.12-utm/pc-bios"
+  for bz in edk2-aarch64-code.fd.bz2 edk2-arm-vars.fd.bz2 edk2-aarch64-secure-code.fd.bz2 edk2-arm-secure-vars.fd.bz2; do
+    curl -fSL --retry 4 --retry-delay 3 "$RAW_BIOS/$bz" | bunzip2 -c > "$OUT_ROOT/firmware/${bz%.bz2}"
+  done
+  curl -fSL --retry 4 --retry-delay 3 -o "$OUT_ROOT/firmware/efi-virtio.rom" "$RAW_BIOS/efi-virtio.rom" || true
 fi
 
 # Package dynamic libraries + recursively resolve and rewrite install names to @rpath/<name>
@@ -369,17 +376,22 @@ resolve_deps() {
       while IFS= read -r dep; do
         [[ -z "$dep" ]] && continue
         case "$dep" in
-          /usr/lib/*|/System/*|@rpath/*) continue ;;
+          /usr/lib/*|/System/*) continue ;;
         esac
         local dep_base
         dep_base="$(basename "$dep")"
+        if [[ "$dep_base" == "$base" ]]; then
+          continue
+        fi
         if [[ -f "$PREFIX/lib/$dep_base" ]]; then
           if [[ ! -f "$OUT_ROOT/lib/$dep_base" ]]; then
             cp -fL "$PREFIX/lib/$dep_base" "$OUT_ROOT/lib/$dep_base"
             chmod 644 "$OUT_ROOT/lib/$dep_base"
             changed=1
           fi
-          install_name_tool -change "$dep" "@rpath/$dep_base" "$f" || true
+          if [[ "$dep" != "@rpath/$dep_base" ]]; then
+            install_name_tool -change "$dep" "@rpath/$dep_base" "$f" || true
+          fi
         fi
       done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
     done
@@ -388,5 +400,9 @@ resolve_deps() {
 
 resolve_deps
 
-echo "[done] Staged files:"
+echo "[done] Staged files & runtime linkage:"
 ls -lh "$OUT_ROOT/lib/" "$OUT_ROOT/firmware/"
+for f in "$OUT_ROOT/lib/"*.dylib; do
+  echo "--- otool -L $(basename "$f") ---"
+  otool -L "$f"
+done

@@ -5,12 +5,12 @@ import Combine
 final class VMStore: ObservableObject {
     @Published var vms: [VMConfig] = []
 
-    static var documentsURL: URL {
+    nonisolated static var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
-    static var vmsRootURL: URL { documentsURL.appendingPathComponent("VMs", isDirectory: true) }
-    static var imagesRootURL: URL { documentsURL.appendingPathComponent("Images", isDirectory: true) }
-    static var sharedRootURL: URL { documentsURL.appendingPathComponent("Shared", isDirectory: true) }
+    nonisolated static var vmsRootURL: URL { documentsURL.appendingPathComponent("VMs", isDirectory: true) }
+    nonisolated static var imagesRootURL: URL { documentsURL.appendingPathComponent("Images", isDirectory: true) }
+    nonisolated static var sharedRootURL: URL { documentsURL.appendingPathComponent("Shared", isDirectory: true) }
 
     init() {
         ensureDirectories()

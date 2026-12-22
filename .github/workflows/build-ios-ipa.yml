@@ -107,6 +107,24 @@ jobs:
           ls -lh ios-app/Sysroot/lib/ ios-app/Sysroot/firmware/
           test -f ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib
           test -f ios-app/Sysroot/firmware/edk2-aarch64-code.fd
+          echo "Checking every @rpath dependency is bundled:"
+          for f in ios-app/Sysroot/lib/*.dylib; do
+            otool -L "$f" | tail -n +2 | awk '{print $1}' | while read -r dep; do
+              case "$dep" in
+                /usr/lib/*|/System/*) ;;
+                @rpath/*)
+                  base="$(basename "$dep")"
+                  if [ ! -f "ios-app/Sysroot/lib/$base" ]; then
+                    echo "ERROR: Missing runtime dylib $base required by $(basename "$f")" >&2
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "WARNING: Non-system/non-rpath dep $dep in $(basename "$f")" >&2
+                  ;;
+              esac
+            done
+          done
 
       - name: Generate Xcode project via XcodeGen
         working-directory: ios-app
