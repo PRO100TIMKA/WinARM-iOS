@@ -68,17 +68,23 @@ jobs:
             build-ios-arm64/prefix
           key: winarm-sysroot-ios-arm64-v3-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
 
-      - name: Restore cached GPU deps prefix (ANGLE + MoltenVK + virglrenderer + LLVM15 + DXMT)
+      - name: Restore cached full GPU deps prefix (after DXMT)
         id: cache-gpu-prefix
         if: ${{ steps.cache-sysroot.outputs.cache-hit != 'true' && github.event.inputs.force_rebuild_qemu != true }}
         uses: actions/cache/restore@v4
         with:
           path: build-ios-arm64/prefix
           key: winarm-gpu-prefix-ios-arm64-v3-dxmt-${{ env.ENABLE_DXMT }}
+
+      - name: Restore cached LLVM 15 + ANGLE + MoltenVK + virglrenderer prefix (exact key)
+        id: cache-llvm15-prefix
+        if: ${{ steps.cache-sysroot.outputs.cache-hit != 'true' && steps.cache-gpu-prefix.outputs.cache-hit != 'true' && github.event.inputs.force_rebuild_qemu != true }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build-ios-arm64/prefix
+          key: winarm-gpu-prefix-ios-arm64-v3-llvm15-4087ebbec39188b9808c539e6ca9d7e76ea980353f4c47e95374f97c2d85e600
           restore-keys: |
-            winarm-gpu-prefix-ios-arm64-v3-llvm15-
             winarm-gpu-prefix-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}
-            winarm-gpu-prefix-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-
             winarm-deps-prefix-ios-arm64-v1
 
       - name: Install build tools (fast pip/binary tools, avoid slow brew source builds)
@@ -126,7 +132,7 @@ jobs:
         run: ./scripts/build_qemu_ios.sh
 
       - name: Save prefix cache after LLVM 15 (protects expensive LLVM build)
-        if: ${{ always() && steps.cache-sysroot.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libLLVMCore.a') != '' }}
+        if: ${{ always() && steps.cache-sysroot.outputs.cache-hit != 'true' && steps.cache-gpu-prefix.outputs.cache-hit != 'true' && steps.cache-llvm15-prefix.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libLLVMCore.a') != '' }}
         uses: actions/cache/save@v4
         with:
           path: build-ios-arm64/prefix
