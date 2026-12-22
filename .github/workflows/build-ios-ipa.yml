@@ -44,10 +44,19 @@ jobs:
     name: WinARM Release IPA (Metal 3D)
     runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 150
+    env:
+      ENABLE_3D: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_3d == false) && '0' || '1' }}
+      ENABLE_DXMT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_dxmt == false) && '0' || '1' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Show resolved build toggles
+        run: |
+          echo "event_name=${{ github.event_name }}"
+          echo "ENABLE_3D=$ENABLE_3D"
+          echo "ENABLE_DXMT=$ENABLE_DXMT"
 
       - name: Restore cached final QEMU 3D sysroot
         id: cache-sysroot
@@ -57,9 +66,7 @@ jobs:
           path: |
             ios-app/Sysroot
             build-ios-arm64/prefix
-          key: winarm-sysroot-ios-arm64-3d-${{ github.event.inputs.enable_3d != false && '1' || '0' }}-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
-          restore-keys: |
-            winarm-sysroot-ios-arm64-3d-${{ github.event.inputs.enable_3d != false && '1' || '0' }}-
+          key: winarm-sysroot-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
 
       - name: Restore cached GPU deps prefix (ANGLE + MoltenVK + virglrenderer + DXMT)
         id: cache-gpu-prefix
@@ -67,9 +74,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-ios-arm64/prefix
-          key: winarm-gpu-prefix-ios-arm64-v1-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
+          key: winarm-gpu-prefix-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}
           restore-keys: |
-            winarm-gpu-prefix-ios-arm64-v1-
+            winarm-gpu-prefix-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-
             winarm-deps-prefix-ios-arm64-v1
 
       - name: Install build tools (fast pip/binary tools, avoid slow brew source builds)
@@ -104,24 +111,20 @@ jobs:
 
       - name: Cross-compile QEMU 10.0.12 + Metal 3D stack (ANGLE + MoltenVK + DXMT + virglrenderer)
         if: steps.cache-sysroot.outputs.cache-hit != 'true'
-        env:
-          ENABLE_3D: ${{ github.event.inputs.enable_3d != false && '1' || '0' }}
-          ENABLE_DXMT: ${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
         run: |
           chmod +x scripts/build_qemu_ios.sh
           ./scripts/build_qemu_ios.sh
 
       - name: Save GPU deps prefix cache (for fast iteration even if later steps fail)
-        if: ${{ always() && steps.cache-sysroot.outputs.cache-hit != 'true' && steps.cache-gpu-prefix.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libvirglrenderer.1.dylib') != '' }}
+        if: ${{ always() && steps.cache-sysroot.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libvirglrenderer.1.dylib') != '' }}
         uses: actions/cache/save@v4
         with:
           path: build-ios-arm64/prefix
-          key: winarm-gpu-prefix-ios-arm64-v1-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
+          key: winarm-gpu-prefix-ios-arm64-v2-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}
 
       - name: Verify staged QEMU + 3D sysroot
-        env:
-          ENABLE_3D: ${{ github.event.inputs.enable_3d != false && '1' || '0' }}
         run: |
+          echo "Verifying ENABLE_3D=$ENABLE_3D ENABLE_DXMT=$ENABLE_DXMT"
           ls -lh ios-app/Sysroot/lib/ ios-app/Sysroot/firmware/
           test -f ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib
           test -f ios-app/Sysroot/firmware/edk2-aarch64-code.fd
@@ -131,6 +134,9 @@ jobs:
             test -f ios-app/Sysroot/lib/libepoxy.0.dylib
             test -d ios-app/Sysroot/Frameworks/MoltenVK.framework
             test -f ios-app/Sysroot/vulkan/icd.d/MoltenVK_icd.json
+            if [ "$ENABLE_DXMT" = "1" ]; then
+              test -f ios-app/Sysroot/lib/libdxmt-native.dylib
+            fi
             ls -lh ios-app/Sysroot/Frameworks/ ios-app/Sysroot/vulkan/icd.d/
           fi
           echo "Checking every @rpath dependency is bundled:"
@@ -259,7 +265,7 @@ jobs:
           ls -lh "${APP_NAME}.ipa"
           shasum -a 256 "${APP_NAME}.ipa"
           echo "=== IPA bundle verification ==="
-          unzip -l "${APP_NAME}.ipa" | head -n 45
+          unzip -l "${APP_NAME}.ipa" | head -n 50
 
       - name: Upload WinARM.ipa artifact
         uses: actions/upload-artifact@v4
