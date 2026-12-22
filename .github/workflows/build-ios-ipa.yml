@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "GitHub runner image (default: macos-15 Apple Silicon)"
+        description: "GitHub runner image (macos-15-intel recommended; macos-15 arm64 may queue)"
         required: false
-        default: "macos-15"
+        default: "macos-15-intel"
       force_rebuild_qemu:
         description: "Force rebuild QEMU iOS sysroot (ignore cache)"
         required: false
@@ -32,7 +32,7 @@ permissions:
 jobs:
   build-ios:
     name: WinARM Release IPA
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
 
     steps:
@@ -49,12 +49,26 @@ jobs:
           restore-keys: |
             winarm-sysroot-ios-arm64-
 
-      - name: Install build tools (host tools + fast xcodegen binary)
+      - name: Install build tools (fast pip/binary tools, avoid slow brew source builds)
         run: |
           if [ "${{ steps.cache-sysroot.outputs.cache-hit }}" != "true" ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bison pkg-config gettext glib meson ninja
-            python3 -m pip install --break-system-packages --user six pyparsing pyyaml setuptools distlib mako packaging 2>/dev/null \
-              || python3 -m pip install --user six pyparsing pyyaml setuptools distlib mako packaging
+            echo "Preinstalled tool check:"
+            for t in cmake ninja meson pkg-config bison msgfmt glib-mkenums glib-compile-resources; do
+              echo "  $t: $(command -v $t || echo MISSING)"
+            done
+            python3 -m pip install --break-system-packages --user meson ninja six pyparsing pyyaml setuptools distlib mako packaging 2>/dev/null \
+              || python3 -m pip install --user meson ninja six pyparsing pyyaml setuptools distlib mako packaging
+            export PATH="$HOME/Library/Python/$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin:$HOME/.local/bin:$PATH"
+            echo "$HOME/Library/Python/$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin" >> "$GITHUB_PATH"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            MISSING_BREW=""
+            command -v pkg-config >/dev/null 2>&1 || MISSING_BREW="$MISSING_BREW pkg-config"
+            command -v msgfmt >/dev/null 2>&1 || MISSING_BREW="$MISSING_BREW gettext"
+            command -v glib-mkenums >/dev/null 2>&1 || MISSING_BREW="$MISSING_BREW glib"
+            if [ -n "$MISSING_BREW" ]; then
+              echo "Installing missing brew tools:$MISSING_BREW"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install $MISSING_BREW
+            fi
           fi
           if ! command -v xcodegen >/dev/null 2>&1; then
             curl -fsSL -o /tmp/xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
