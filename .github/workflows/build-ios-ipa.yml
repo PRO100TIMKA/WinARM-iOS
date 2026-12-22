@@ -132,7 +132,7 @@ jobs:
           path: build-ios-arm64/prefix
           key: winarm-gpu-prefix-ios-arm64-v3-llvm15-${{ hashFiles('scripts/build_qemu_ios.sh') }}
 
-      - name: Stage 3 — DXMT (libdxmt-native.dylib: D3D11/DXGI -> Metal)
+      - name: "Stage 3 — DXMT (libdxmt-native.dylib, D3D11/DXGI -> Metal)"
         if: steps.cache-sysroot.outputs.cache-hit != 'true' && env.ENABLE_3D == '1' && env.ENABLE_DXMT == '1'
         env:
           STAGE: dxmt
