@@ -24,6 +24,8 @@ UTM_PATCH_BASE="https://raw.githubusercontent.com/utmapp/UTM/${UTM_COMMIT}/patch
 # Build toggles (allow fast incremental CI stages)
 ENABLE_3D="${ENABLE_3D:-1}"
 ENABLE_DXMT="${ENABLE_DXMT:-1}"
+# Optional stage filter: all | deps | llvm15 | dxmt | qemu_stage
+STAGE="${STAGE:-all}"
 
 # Pinned upstream sources (matching UTM v5.0.9-2 verified iOS toolchain)
 FFI_SRC="https://github.com/libffi/libffi/releases/download/v3.5.0/libffi-3.5.0.tar.gz"
@@ -486,46 +488,66 @@ EOF
   fi
 
   # B6. Optional DXMT (Neptune D3D11/D3D10/DXGI -> Metal native iOS backend)
-  if [[ "$ENABLE_DXMT" == "1" && ! -f "$PREFIX/lib/libdxmt-native.dylib" ]]; then
-    echo "[3D] Building LLVM 15.0.7 (IR-only, no targets) for DXMT..."
-    if [[ ! -f "$PREFIX/lib/libLLVMCore.a" ]]; then
-      LLVM_DIR="$(download_extract "$LLVM15_SRC" "llvm-project-15.0.7.src.patch" 3>&1 >/dev/stderr)"
-      rm -rf "$LLVM_DIR/_build"
-      cmake_clean_env -S "$LLVM_DIR/llvm" -B "$LLVM_DIR/_build" \
-        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TC" \
-        -DLLVM_ENABLE_ZSTD=OFF \
-        -DLLVM_TARGETS_TO_BUILD="" \
-        -DLLVM_BUILD_TOOLS=OFF \
-        -DLLVM_INCLUDE_TESTS=OFF \
-        -DLLVM_INCLUDE_EXAMPLES=OFF \
-        -DLLVM_INCLUDE_BENCHMARKS=OFF \
-        -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=OFF \
-        -DLLVM_ENABLE_TERMINFO=OFF
-      cmake_clean_env --build "$LLVM_DIR/_build" --parallel "$NCPU"
-      cmake_clean_env --install "$LLVM_DIR/_build"
+  if [[ "$ENABLE_DXMT" == "1" ]]; then
+    if [[ "$STAGE" == "all" || "$STAGE" == "llvm15" ]]; then
+      if [[ ! -f "$PREFIX/lib/libLLVMCore.a" ]]; then
+        echo "[3D] Building LLVM 15.0.7 (IR-only, Ninja, trimmed) for DXMT..."
+        LLVM_DIR="$(download_extract "$LLVM15_SRC" "llvm-project-15.0.7.src.patch" 3>&1 >/dev/stderr)"
+        rm -rf "$LLVM_DIR/_build"
+        cmake_clean_env -G Ninja -S "$LLVM_DIR/llvm" -B "$LLVM_DIR/_build" \
+          -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TC" \
+          -DLLVM_ENABLE_ZSTD=OFF \
+          -DLLVM_ENABLE_ZLIB=OFF \
+          -DLLVM_ENABLE_LIBXML2=OFF \
+          -DLLVM_ENABLE_LIBEDIT=OFF \
+          -DLLVM_ENABLE_TERMINFO=OFF \
+          -DLLVM_ENABLE_BINDINGS=OFF \
+          -DLLVM_ENABLE_OCAMLDOC=OFF \
+          -DLLVM_TARGETS_TO_BUILD="" \
+          -DLLVM_BUILD_TOOLS=OFF \
+          -DLLVM_BUILD_UTILS=OFF \
+          -DLLVM_INCLUDE_UTILS=OFF \
+          -DLLVM_INCLUDE_TESTS=OFF \
+          -DLLVM_INCLUDE_EXAMPLES=OFF \
+          -DLLVM_INCLUDE_BENCHMARKS=OFF \
+          -DLLVM_INCLUDE_DOCS=OFF \
+          -DLLVM_ENABLE_ASSERTIONS=OFF \
+          -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=OFF
+        cmake_clean_env --build "$LLVM_DIR/_build" --parallel "$NCPU"
+        cmake_clean_env --install "$LLVM_DIR/_build"
+      fi
     fi
 
-    echo "[3D] Building DXMT (libdxmt-native.dylib: D3D11 -> Metal) for iOS arm64..."
-    DXMT_DIR="$WORK_DIR/dxmt"
-    clone_checkout "$DXMT_REPO" "$DXMT_COMMIT" "$DXMT_DIR"
-    rm -rf "$DXMT_DIR/_build"
-    meson setup "$DXMT_DIR/_build" "$DXMT_DIR" --prefix="$PREFIX" --buildtype=release \
-      --cross-file "$CROSS_DARWIN" \
-      -Dnative_llvm_path="$PREFIX"
-    meson compile -C "$DXMT_DIR/_build" -j "$NCPU"
-    meson install -C "$DXMT_DIR/_build"
+    if [[ "$STAGE" == "all" || "$STAGE" == "dxmt" ]]; then
+      if [[ ! -f "$PREFIX/lib/libdxmt-native.dylib" ]]; then
+        echo "[3D] Building DXMT (libdxmt-native.dylib: D3D11 -> Metal) for iOS arm64..."
+        DXMT_DIR="$WORK_DIR/dxmt"
+        clone_checkout "$DXMT_REPO" "$DXMT_COMMIT" "$DXMT_DIR"
+        rm -rf "$DXMT_DIR/_build"
+        meson setup "$DXMT_DIR/_build" "$DXMT_DIR" --prefix="$PREFIX" --buildtype=release \
+          --cross-file "$CROSS_DARWIN" \
+          -Dnative_llvm_path="$PREFIX"
+        meson compile -C "$DXMT_DIR/_build" -j "$NCPU"
+        meson install -C "$DXMT_DIR/_build"
+      fi
+    fi
   fi
 
   QEMU_GL_FLAGS=(--enable-opengl --enable-virglrenderer)
+fi
+
+if [[ "$STAGE" == "deps" || "$STAGE" == "llvm15" || "$STAGE" == "dxmt" ]]; then
+  echo "[stage=$STAGE] Completed cleanly."
+  exit 0
 fi
 
 # =============================================================================
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms2"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
