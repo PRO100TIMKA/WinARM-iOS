@@ -179,9 +179,12 @@ jobs:
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
             find "Payload/${APP_NAME}.app/Frameworks" -maxdepth 1 \( -name "*.dylib" -o -name "*.framework" \) -exec codesign -f -s - {} \;
           fi && \
-          find "Payload/${APP_NAME}.app" -maxdepth 3 -name "*.metallib" -exec codesign -f -s - {} \; && \
           xattr -cr "Payload/${APP_NAME}.app" && \
-          codesign -f -s - --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app" && \
+          ls -la "Payload/${APP_NAME}.app/" && \
+          if ! codesign -f -s - --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app"; then
+            echo "Retrying ad-hoc signing with --deep (for Xcode 16.4 default.metallib subcomponent)..."
+            codesign -f -s - --deep --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app"
+          fi && \
           codesign -dvvv --entitlements - "Payload/${APP_NAME}.app" 2>&1 | head -n 45 && \
           COPYFILE_DISABLE=1 zip -qry "${APP_NAME}.ipa" Payload
           ls -lh "${APP_NAME}.ipa"
