@@ -287,6 +287,7 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" ]]; then
   python3 "$PATCHES_DIR/apply_winarm_patch.py" "$QEMU_DIR" "$PATCHES_DIR"
 
   # Ensure qemu configure uses macOS/iOS host tools cleanly
+  export MESON="$(command -v meson)"
   mkdir -p "$QEMU_DIR/_build"
   (
     cd "$QEMU_DIR/_build"
@@ -318,7 +319,6 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" ]]; then
       --disable-tools \
       --extra-cflags="$COMMON_CFLAGS" \
       --extra-ldflags="$COMMON_LDFLAGS" \
-      --meson="$(command -v meson)" \
       --cc="$CC_BIN $TARGET_TRIPLE" \
       --cxx="$CXX_BIN $TARGET_TRIPLE" \
       --objcc="$CC_BIN $TARGET_TRIPLE"
