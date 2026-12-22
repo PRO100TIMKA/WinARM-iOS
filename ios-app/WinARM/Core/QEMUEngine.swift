@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 @MainActor
 final class QEMUEngine: ObservableObject {
@@ -15,12 +16,41 @@ final class QEMUEngine: ObservableObject {
 
     private var statsTimer: Timer?
     private var nextHMPId: UInt64 = 1
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     init() {
         setupCallbacks()
+        setupLifecycleObservers()
+    }
+
+    deinit {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func setupLifecycleObservers() {
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.bridge.setGLPaused(true)
+                }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.bridge.setGLPaused(false)
+                }
+            }
+        )
     }
 
     private func setupCallbacks() {
+        framebuffer.onGLFramePresented = { [weak bridge] in
+            bridge?.notifyGLFrameDone()
+        }
         bridge.onDisplaySwitch = { [weak self] w, h in
             self?.framebuffer.resize(width: Int(w), height: Int(h))
         }
@@ -32,6 +62,27 @@ final class QEMUEngine: ObservableObject {
                 stride: Int(stride),
                 x: Int(x), y: Int(y), w: Int(w), h: Int(h)
             )
+        }
+        bridge.onGLMetalScanout = { [weak self] tex, bw, bh, x, y, w, h, y0Top in
+            self?.framebuffer.setNativeMetalTexture(
+                tex,
+                backingWidth: Int(bw),
+                backingHeight: Int(bh),
+                x: Int(x), y: Int(y), w: Int(w), h: Int(h),
+                y0Top: y0Top
+            )
+        }
+        bridge.onGLIOSurfaceScanout = { [weak self] surf, bw, bh, x, y, w, h, y0Top in
+            self?.framebuffer.setIOSurface(
+                surf,
+                backingWidth: Int(bw),
+                backingHeight: Int(bh),
+                x: Int(x), y: Int(y), w: Int(w), h: Int(h),
+                y0Top: y0Top
+            )
+        }
+        bridge.onGLUpdate = { [weak self] _, _, _, _ in
+            self?.framebuffer.markGLUpdate()
         }
         bridge.onCursorDefine = { [weak self] data, w, h, hx, hy in
             self?.framebuffer.updateCursor(argbData: data, width: Int(w), height: Int(h), hotX: Int(hx), hotY: Int(hy))
@@ -92,9 +143,12 @@ final class QEMUEngine: ObservableObject {
             ])
         }
 
-        let safeRAMMB = min(vm.ramMB, jit.recommendedMaxVMRAMMB)
+        // Reserve extra Jetsam headroom when 3D hostmem/Metal caches are active
+        let hostmemReserveMB = vm.displayMode.is3D ? max(128, min(512, vm.gpuHostmemMB)) : 0
+        let budget = max(1024, jit.recommendedMaxVMRAMMB - (vm.displayMode.is3D ? min(hostmemReserveMB, 256) : 0))
+        let safeRAMMB = min(vm.ramMB, budget)
         if safeRAMMB < vm.ramMB {
-            appendLog("RAM автоматически ограничена до \(safeRAMMB) MB под текущий лимит Jetsam (доступно \(jit.availableRAMMB) MB).")
+            appendLog("RAM ограничена до \(safeRAMMB) MB (резерв под Jetsam/Metal 3D, доступно \(jit.availableRAMMB) MB).")
         }
 
         var args: [String] = [
@@ -120,12 +174,37 @@ final class QEMUEngine: ObservableObject {
             args += ["-device", "virtio-keyboard-pci", "-device", "virtio-mouse-pci"]
         }
 
-        // Display adapter
+        // Display adapter (2D or 3D Metal zero-copy via virglrenderer)
+        let hostmem = max(128, min(512, vm.gpuHostmemMB))
         switch vm.displayMode {
         case .virtioRamfb:
             args += ["-device", "virtio-ramfb,xres=\(vm.displayWidth),yres=\(vm.displayHeight)"]
+        case .virtioRamfbGL:
+            var props = "virtio-ramfb-gl,xres=\(vm.displayWidth),yres=\(vm.displayHeight),blob=true"
+            if vm.enableVenus || vm.enableNeptune {
+                props += ",hostmem=\(hostmem)M"
+            }
+            if vm.enableVenus {
+                props += ",venus=true"
+            }
+            if vm.enableNeptune {
+                props += ",neptune=true"
+            }
+            args += ["-device", props]
         case .virtioGpuPci:
             args += ["-device", "virtio-gpu-pci,xres=\(vm.displayWidth),yres=\(vm.displayHeight)"]
+        case .virtioGpuGLPci:
+            var props = "virtio-gpu-gl-pci,xres=\(vm.displayWidth),yres=\(vm.displayHeight),blob=true"
+            if vm.enableVenus || vm.enableNeptune {
+                props += ",hostmem=\(hostmem)M"
+            }
+            if vm.enableVenus {
+                props += ",venus=true"
+            }
+            if vm.enableNeptune {
+                props += ",neptune=true"
+            }
+            args += ["-device", props]
         case .ramfb:
             args += ["-device", "ramfb"]
         }
@@ -151,7 +230,7 @@ final class QEMUEngine: ObservableObject {
             ]
         }
 
-        // Optional VirtIO / UTM Guest Tools ISO
+        // Optional VirtIO / 3D GPU Drivers ISO
         if let drvName = vm.driversISOFileName, let drvURL = images.url(for: drvName) {
             args += [
                 "-drive", "if=none,id=cd1,media=cdrom,readonly=on,file=\(drvURL.path)",
@@ -190,7 +269,7 @@ final class QEMUEngine: ObservableObject {
             ]
         }
 
-        // Optional 9p shared folder (Linux/capable guests)
+        // Optional 9p shared folder
         if vm.enable9pShare {
             args += [
                 "-fsdev", "local,id=fs0,path=\(VMStore.sharedRootURL.path),security_model=none",
@@ -198,7 +277,6 @@ final class QEMUEngine: ObservableObject {
             ]
         }
 
-        // Extra user flags (whitespace-split)
         let extra = vm.extraQEMUArgs.trimmingCharacters(in: .whitespacesAndNewlines)
         if !extra.isEmpty {
             args += extra.split(separator: " ").map(String.init)
@@ -223,12 +301,12 @@ final class QEMUEngine: ObservableObject {
 
         do {
             let args = try buildArguments(for: vm, store: store, images: images, jit: jit)
-            appendLog("Starting \(vm.name) [\(jit.status.shortLabel), \(vm.cpuCores) cores, \(vm.ramMB) MB, \(vm.displayMode.rawValue)]")
+            appendLog("Starting \(vm.name) [\(jit.status.shortLabel), \(vm.cpuCores) cores, \(vm.ramMB) MB, \(vm.displayMode.rawValue), 3D=\(vm.displayMode.is3D)]")
             appendLog("Command: " + args.joined(separator: " "))
             input.touchMode = vm.touchMode
             input.enableGamepad = vm.enableGamepadMapping
 
-            try bridge.start(withArguments: args, targetFPS: Int32(vm.targetFPS))
+            try bridge.start(withArguments: args, targetFPS: Int32(vm.targetFPS), enable3D: vm.displayMode.is3D)
             isRunning = true
             stats.isRunning = true
             stats.jitLabel = jit.status.shortLabel
@@ -284,7 +362,8 @@ final class QEMUEngine: ObservableObject {
                     audioSamplesPlayed: self.audioEngine.samplesPlayed,
                     isRunning: self.isRunning,
                     availableRAMMB: jit.availableRAMMB,
-                    jitLabel: jit.status.shortLabel
+                    jitLabel: jit.status.shortLabel,
+                    renderBackend: snap.backend.rawValue
                 )
             }
         }

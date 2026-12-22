@@ -120,7 +120,7 @@ struct VMRunView: View {
                     Circle()
                         .fill(engine.stats.jitLabel == "JIT OFF" ? WinARMTheme.warn : WinARMTheme.ok)
                         .frame(width: 7, height: 7)
-                    Text("\(engine.stats.jitLabel) · \(engine.stats.metalFPS) FPS · \(engine.stats.guestWidth)×\(engine.stats.guestHeight) · \(engine.stats.availableRAMMB)M")
+                    Text("\(engine.stats.jitLabel) · \(engine.stats.renderBackend) · \(engine.stats.metalFPS) FPS · \(engine.stats.guestWidth)×\(engine.stats.guestHeight) · \(engine.stats.availableRAMMB)M")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white)
                 }

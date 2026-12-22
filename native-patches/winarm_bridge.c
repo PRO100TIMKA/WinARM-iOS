@@ -1,5 +1,6 @@
 /*
- * WinARM in-process Display/Input/HMP bridge for QEMU 10.0+ on iOS.
+ * WinARM in-process Display (2D + Zero-Copy Metal/ANGLE 3D)/Input/HMP bridge
+ * for QEMU 10.0+ on iOS arm64.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -12,10 +13,45 @@
 #include "qapi/qapi-types-ui.h"
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
+#include "qemu/timer.h"
 #include "system/runstate.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/surface.h"
+
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+#include "ui/egl-context.h"
+#include "ui/egl-helpers.h"
+#include "ui/shader.h"
+#endif
+
+#if defined(__APPLE__) && defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
+#ifndef EGL_IOSURFACE_ANGLE
+#define EGL_IOSURFACE_ANGLE 0x3454
+#endif
+#ifndef EGL_TEXTURE_INTERNAL_FORMAT_ANGLE
+#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE 0x345D
+#endif
+#ifndef EGL_IOSURFACE_PLANE_ANGLE
+#define EGL_IOSURFACE_PLANE_ANGLE 0x345A
+#endif
+#ifndef EGL_TEXTURE_TYPE_ANGLE
+#define EGL_TEXTURE_TYPE_ANGLE 0x345B
+#endif
+#ifndef EGL_TEXTURE_RECTANGLE_ANGLE
+#define EGL_TEXTURE_RECTANGLE_ANGLE 0x3480
+#endif
+#ifndef GL_TEXTURE_RECTANGLE
+#define GL_TEXTURE_RECTANGLE 0x84F5
+#endif
+#ifndef GL_BGRA_EXT
+#define GL_BGRA_EXT 0x80E1
+#endif
+#endif
+
+extern int display_opengl;
 
 typedef enum WinARMEventKind {
     EVT_KEY = 1,
@@ -27,6 +63,7 @@ typedef enum WinARMEventKind {
     EVT_QUIT,
     EVT_HMP,
     EVT_REFRESH_HZ,
+    EVT_GL_FRAME_DONE,
 } WinARMEventKind;
 
 typedef struct WinARMEvent {
@@ -41,6 +78,7 @@ typedef struct WinARMEvent {
 } WinARMEvent;
 
 #define WINARM_EVENT_CAP 1024
+#define WINARM_GL_UNBLOCK_TIMEOUT_MS 120
 
 static WinARMCallbacks g_cb = {0};
 static QemuMutex g_cb_lock;
@@ -58,6 +96,27 @@ static uint8_t *g_conv_buf = NULL;
 static size_t g_conv_cap = 0;
 static int g_cur_w = 0;
 static int g_cur_h = 0;
+
+static bool g_gl_inited = false;
+static bool g_gl_blocked = false;
+static bool g_gl_paused = false;
+static QEMUTimer *g_gl_unblock_timer = NULL;
+
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+static DisplayGLCtx g_dgc;
+static QEMUGLContext g_primary_gl_ctx = NULL;
+static QemuGLShader *g_gls = NULL;
+#if defined(__APPLE__)
+static IOSurfaceRef g_iosurface = NULL;
+static EGLSurface g_iosurface_esurf = EGL_NO_SURFACE;
+static egl_fb g_iosurface_fb = EGL_FB_INIT;
+static uint32_t g_iosurface_w = 0;
+static uint32_t g_iosurface_h = 0;
+static uint32_t g_gl_scanout_tex_id = 0;
+static bool g_gl_scanout_y0_top = false;
+static bool g_gl_scanout_is_native_metal = false;
+#endif
+#endif
 
 static void ensure_locks(void)
 {
@@ -94,13 +153,48 @@ static void log_msg(const char *msg)
     }
 }
 
+static void gl_unblock_now(void)
+{
+    if (g_gl_unblock_timer) {
+        timer_del(g_gl_unblock_timer);
+    }
+    if (g_gl_blocked && g_dcl_registered && g_dcl.con) {
+        g_gl_blocked = false;
+        graphic_hw_gl_block(g_dcl.con, false);
+    }
+}
+
+static void gl_unblock_timer_cb(void *opaque)
+{
+    (void)opaque;
+    gl_unblock_now();
+}
+
+static void gl_arm_block(void)
+{
+    if (!g_dcl_registered || !g_dcl.con) {
+        return;
+    }
+    if (__atomic_load_n(&g_gl_paused, __ATOMIC_ACQUIRE)) {
+        /* App is backgrounded/paused: never stall guest GPU into Windows TDR 0x7E. */
+        return;
+    }
+    if (!g_gl_blocked) {
+        g_gl_blocked = true;
+        graphic_hw_gl_block(g_dcl.con, true);
+    }
+    if (g_gl_unblock_timer) {
+        timer_mod(g_gl_unblock_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + WINARM_GL_UNBLOCK_TIMEOUT_MS);
+    }
+}
+
 static void enqueue_event(WinARMEvent evt)
 {
     ensure_locks();
     qemu_mutex_lock(&g_evt_lock);
     size_t next = (g_q_tail + 1) % WINARM_EVENT_CAP;
     if (next == g_q_head) {
-        /* Drop oldest event to keep input responsive under saturation. */
         if (g_queue[g_q_head].text) {
             g_free(g_queue[g_q_head].text);
             g_queue[g_q_head].text = NULL;
@@ -180,6 +274,9 @@ static void winarm_drain_queue_bh(void *opaque)
                 update_displaychangelistener(&g_dcl, interval_ms);
             }
             break;
+        case EVT_GL_FRAME_DONE:
+            gl_unblock_now();
+            break;
         case EVT_HMP:
             if (evt.text) {
                 Error *err = NULL;
@@ -203,6 +300,137 @@ static void winarm_drain_queue_bh(void *opaque)
     }
 }
 
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL) && defined(__APPLE__)
+static void iosurface_destroy(void)
+{
+    if (g_iosurface_esurf != EGL_NO_SURFACE && qemu_egl_display) {
+        if (g_primary_gl_ctx) {
+            eglMakeCurrent(qemu_egl_display, g_iosurface_esurf, g_iosurface_esurf, g_primary_gl_ctx);
+            eglReleaseTexImage(qemu_egl_display, g_iosurface_esurf, EGL_BACK_BUFFER);
+            egl_fb_destroy(&g_iosurface_fb);
+        }
+        qemu_egl_destroy_surface(g_iosurface_esurf);
+        g_iosurface_esurf = EGL_NO_SURFACE;
+    }
+    if (g_iosurface) {
+        CFRelease(g_iosurface);
+        g_iosurface = NULL;
+    }
+    g_iosurface_w = 0;
+    g_iosurface_h = 0;
+}
+
+static bool iosurface_ensure(uint32_t width, uint32_t height)
+{
+    if (width == 0 || height == 0 || !qemu_egl_display || !g_primary_gl_ctx) {
+        return false;
+    }
+    if (g_iosurface && g_iosurface_w == width && g_iosurface_h == height &&
+        g_iosurface_esurf != EGL_NO_SURFACE) {
+        return true;
+    }
+    iosurface_destroy();
+
+    int bpe = 4;
+    int bytes_per_row = (int)IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * bpe);
+    size_t alloc_size = IOSurfaceAlignProperty(kIOSurfaceAllocSize, (size_t)bytes_per_row * height);
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!dict) {
+        return false;
+    }
+    int w_i = (int)width;
+    int h_i = (int)height;
+    uint32_t fmt = 'BGRA';
+    int64_t alloc_i = (int64_t)alloc_size;
+
+    CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &w_i);
+    CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &h_i);
+    CFNumberRef cf_bpe = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bpe);
+    CFNumberRef cf_bpr = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bytes_per_row);
+    CFNumberRef cf_alloc = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &alloc_i);
+    CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fmt);
+
+    CFDictionarySetValue(dict, kIOSurfaceWidth, cf_w);
+    CFDictionarySetValue(dict, kIOSurfaceHeight, cf_h);
+    CFDictionarySetValue(dict, kIOSurfaceBytesPerElement, cf_bpe);
+    CFDictionarySetValue(dict, kIOSurfaceBytesPerRow, cf_bpr);
+    CFDictionarySetValue(dict, kIOSurfaceAllocSize, cf_alloc);
+    CFDictionarySetValue(dict, kIOSurfacePixelFormat, cf_fmt);
+
+    CFRelease(cf_w);
+    CFRelease(cf_h);
+    CFRelease(cf_bpe);
+    CFRelease(cf_bpr);
+    CFRelease(cf_alloc);
+    CFRelease(cf_fmt);
+
+    IOSurfaceRef surf = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if (!surf) {
+        log_msg("winarm_bridge: IOSurfaceCreate failed");
+        return false;
+    }
+
+    EGLint target = 0;
+    GLenum tex_target = GL_TEXTURE_2D;
+    if (eglGetConfigAttrib(qemu_egl_display, qemu_egl_config,
+                           EGL_BIND_TO_TEXTURE_TARGET_ANGLE, &target) == EGL_TRUE) {
+        if (target == EGL_TEXTURE_RECTANGLE_ANGLE) {
+            tex_target = GL_TEXTURE_RECTANGLE;
+        }
+    }
+
+    const EGLint attribs[] = {
+        EGL_WIDTH,                         (EGLint)width,
+        EGL_HEIGHT,                        (EGLint)height,
+        EGL_IOSURFACE_PLANE_ANGLE,         0,
+        EGL_TEXTURE_TARGET,                target ? target : EGL_TEXTURE_2D,
+        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
+        EGL_TEXTURE_FORMAT,                EGL_TEXTURE_RGBA,
+        EGL_TEXTURE_TYPE_ANGLE,            GL_UNSIGNED_BYTE,
+        EGL_NONE,                          EGL_NONE,
+    };
+
+    EGLSurface esurf = qemu_egl_init_buffer_surface(
+        g_primary_gl_ctx, EGL_IOSURFACE_ANGLE, (EGLClientBuffer)surf, attribs);
+    if (esurf == EGL_NO_SURFACE) {
+        log_msg("winarm_bridge: EGL IOSurface pbuffer creation failed");
+        CFRelease(surf);
+        return false;
+    }
+
+    eglMakeCurrent(qemu_egl_display, esurf, esurf, g_primary_gl_ctx);
+    egl_fb_setup_new_tex_target(&g_iosurface_fb, (int)width, (int)height, tex_target);
+    if (eglBindTexImage(qemu_egl_display, esurf, EGL_BACK_BUFFER) != EGL_TRUE) {
+        log_msg("winarm_bridge: eglBindTexImage failed");
+        egl_fb_destroy(&g_iosurface_fb);
+        qemu_egl_destroy_surface(esurf);
+        CFRelease(surf);
+        return false;
+    }
+
+    g_iosurface = surf;
+    g_iosurface_esurf = esurf;
+    g_iosurface_w = width;
+    g_iosurface_h = height;
+    return true;
+}
+
+static void iosurface_blit_gl_texture(uint32_t src_tex, bool flip)
+{
+    if (!g_iosurface || g_iosurface_esurf == EGL_NO_SURFACE || !g_gls || src_tex == 0) {
+        return;
+    }
+    egl_fb tmp_fb = { .texture = src_tex, .texture_target = GL_TEXTURE_2D };
+    eglMakeCurrent(qemu_egl_display, g_iosurface_esurf, g_iosurface_esurf, g_primary_gl_ctx);
+    egl_texture_blit(g_gls, &g_iosurface_fb, &tmp_fb, flip);
+    glFlush();
+}
+#endif
+
 static void convert_surface_to_bgra(DisplaySurface *s, int x, int y, int w, int h,
                                     const uint8_t **out_ptr, int *out_stride)
 {
@@ -213,7 +441,6 @@ static void convert_surface_to_bgra(DisplaySurface *s, int x, int y, int w, int 
     const uint8_t *src = surface_data(s);
 
     if (fmt == PIXMAN_a8r8g8b8 || fmt == PIXMAN_x8r8g8b8) {
-        /* Little-endian memory layout is B, G, R, A/X -> native MTLPixelFormatBGRA8Unorm. */
         *out_ptr = src;
         *out_stride = src_stride;
         return;
@@ -360,6 +587,140 @@ static void winarm_dpy_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cur
     }
 }
 
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+static void winarm_dpy_gl_scanout_disable(DisplayChangeListener *dcl)
+{
+    (void)dcl;
+#if defined(__APPLE__)
+    g_gl_scanout_tex_id = 0;
+    g_gl_scanout_is_native_metal = false;
+#endif
+    gl_unblock_now();
+
+    WinARMCallbacks cb;
+    qemu_mutex_lock(&g_cb_lock);
+    cb = g_cb;
+    qemu_mutex_unlock(&g_cb_lock);
+    if (cb.on_gl_scanout) {
+        cb.on_gl_scanout(cb.ctx, WINARM_SCANOUT_NONE, NULL, 0, 0, 0, 0, 0, 0, false);
+    }
+}
+
+static void winarm_dpy_gl_scanout_texture(DisplayChangeListener *dcl,
+                                          uint32_t backing_id,
+                                          bool backing_y_0_top,
+                                          uint32_t backing_width,
+                                          uint32_t backing_height,
+                                          uint32_t x, uint32_t y,
+                                          uint32_t w, uint32_t h,
+                                          ScanoutTextureNative native)
+{
+    (void)dcl;
+    WinARMCallbacks cb;
+    qemu_mutex_lock(&g_cb_lock);
+    cb = g_cb;
+    qemu_mutex_unlock(&g_cb_lock);
+
+    if (native.type == SCANOUT_TEXTURE_NATIVE_TYPE_METAL && native.handle) {
+        /* Direct zero-copy id<MTLTexture> from MoltenVK (Venus) or DXMT (Neptune). */
+#if defined(__APPLE__)
+        g_gl_scanout_is_native_metal = true;
+        g_gl_scanout_tex_id = 0;
+#endif
+        if (cb.on_gl_scanout) {
+            cb.on_gl_scanout(cb.ctx, WINARM_SCANOUT_METAL_TEXTURE, native.handle,
+                             backing_width, backing_height, x, y, w, h, backing_y_0_top);
+        }
+        return;
+    }
+
+#if defined(__APPLE__)
+    /* Fallback zero-copy path for VirGL / OpenGL ES textures rendered by ANGLE (Metal). */
+    g_gl_scanout_is_native_metal = false;
+    g_gl_scanout_tex_id = backing_id;
+    g_gl_scanout_y0_top = backing_y_0_top;
+    if (backing_id != 0 && backing_width > 0 && backing_height > 0 &&
+        iosurface_ensure(backing_width, backing_height)) {
+        iosurface_blit_gl_texture(backing_id, !backing_y_0_top);
+        if (cb.on_gl_scanout) {
+            cb.on_gl_scanout(cb.ctx, WINARM_SCANOUT_IOSURFACE, (void *)g_iosurface,
+                             backing_width, backing_height, x, y, w, h, true);
+        }
+        return;
+    }
+#endif
+
+    if (cb.on_gl_scanout) {
+        cb.on_gl_scanout(cb.ctx, WINARM_SCANOUT_NONE, NULL, 0, 0, 0, 0, 0, 0, false);
+    }
+}
+
+static void winarm_dpy_gl_update(DisplayChangeListener *dcl,
+                                 uint32_t x, uint32_t y,
+                                 uint32_t w, uint32_t h)
+{
+    (void)dcl;
+#if defined(__APPLE__)
+    if (!g_gl_scanout_is_native_metal && g_gl_scanout_tex_id != 0 && g_iosurface) {
+        iosurface_blit_gl_texture(g_gl_scanout_tex_id, !g_gl_scanout_y0_top);
+    }
+#endif
+
+    WinARMCallbacks cb;
+    qemu_mutex_lock(&g_cb_lock);
+    cb = g_cb;
+    qemu_mutex_unlock(&g_cb_lock);
+
+    if (cb.on_gl_update) {
+        gl_arm_block();
+        cb.on_gl_update(cb.ctx, x, y, w, h);
+    }
+}
+
+static bool winarm_gl_is_compatible_dcl(DisplayGLCtx *dgc, DisplayChangeListener *dcl)
+{
+    (void)dgc;
+    return dcl == &g_dcl;
+}
+
+static QEMUGLContext winarm_gl_create_context(DisplayGLCtx *dgc, QEMUGLParams *params)
+{
+    if (g_primary_gl_ctx && qemu_egl_display) {
+        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, g_primary_gl_ctx);
+    }
+    return qemu_egl_create_context(dgc, params);
+}
+
+static void winarm_gl_destroy_context(DisplayGLCtx *dgc, QEMUGLContext ctx)
+{
+    qemu_egl_destroy_context(dgc, ctx);
+}
+
+static int winarm_gl_make_context_current(DisplayGLCtx *dgc, QEMUGLContext ctx)
+{
+    return qemu_egl_make_context_current(dgc, ctx);
+}
+
+static const DisplayGLCtxOps winarm_dgc_ops = {
+    .dpy_gl_ctx_is_compatible_dcl = winarm_gl_is_compatible_dcl,
+    .dpy_gl_ctx_create            = winarm_gl_create_context,
+    .dpy_gl_ctx_destroy           = winarm_gl_destroy_context,
+    .dpy_gl_ctx_make_current      = winarm_gl_make_context_current,
+};
+
+static const DisplayChangeListenerOps winarm_dcl_gl_ops = {
+    .dpy_name               = "winarm-metal-gl",
+    .dpy_refresh            = winarm_dpy_refresh,
+    .dpy_gfx_update         = winarm_dpy_gfx_update,
+    .dpy_gfx_switch         = winarm_dpy_gfx_switch,
+    .dpy_mouse_set          = winarm_dpy_mouse_set,
+    .dpy_cursor_define      = winarm_dpy_cursor_define,
+    .dpy_gl_scanout_disable = winarm_dpy_gl_scanout_disable,
+    .dpy_gl_scanout_texture = winarm_dpy_gl_scanout_texture,
+    .dpy_gl_update          = winarm_dpy_gl_update,
+};
+#endif /* CONFIG_OPENGL && CONFIG_EGL */
+
 static const DisplayChangeListenerOps winarm_dcl_ops = {
     .dpy_name          = "winarm-metal",
     .dpy_refresh       = winarm_dpy_refresh,
@@ -373,7 +734,7 @@ static const DisplayChangeListenerOps winarm_dcl_ops = {
 
 int winarm_bridge_version(void)
 {
-    return 1;
+    return 2;
 }
 
 void winarm_set_callbacks(const WinARMCallbacks *cb)
@@ -388,11 +749,40 @@ void winarm_set_callbacks(const WinARMCallbacks *cb)
     qemu_mutex_unlock(&g_cb_lock);
 }
 
+int winarm_init_gl_display(void)
+{
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+    if (g_gl_inited) {
+        return 0;
+    }
+    if (qemu_egl_init_dpy_cocoa(DISPLAY_GL_MODE_ES) < 0) {
+        log_msg("winarm_init_gl_display: qemu_egl_init_dpy_cocoa(DISPLAY_GL_MODE_ES) failed");
+        return -1;
+    }
+    g_primary_gl_ctx = qemu_egl_init_ctx();
+    if (!g_primary_gl_ctx) {
+        log_msg("winarm_init_gl_display: qemu_egl_init_ctx() failed");
+        return -1;
+    }
+    display_opengl = DISPLAY_GL_MODE_ES;
+    g_gls = qemu_gl_init_shader();
+    g_gl_inited = true;
+    log_msg("winarm_init_gl_display: ANGLE Metal EGL display initialized (DISPLAY_GL_MODE_ES)");
+    return 0;
+#else
+    log_msg("winarm_init_gl_display: OpenGL/EGL not compiled into this QEMU build");
+    return -1;
+#endif
+}
+
 int winarm_attach_console(int target_fps)
 {
     ensure_locks();
     if (!g_drain_bh) {
         g_drain_bh = qemu_bh_new(winarm_drain_queue_bh, NULL);
+    }
+    if (!g_gl_unblock_timer) {
+        g_gl_unblock_timer = timer_new_ms(QEMU_CLOCK_REALTIME, gl_unblock_timer_cb, NULL);
     }
     if (g_dcl_registered) {
         return 0;
@@ -403,21 +793,51 @@ int winarm_attach_console(int target_fps)
         return -1;
     }
     memset(&g_dcl, 0, sizeof(g_dcl));
-    g_dcl.ops = &winarm_dcl_ops;
     g_dcl.con = con;
     g_dcl.update_interval = target_fps >= 90 ? 8 : 16;
+
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+    if (g_gl_inited) {
+        memset(&g_dgc, 0, sizeof(g_dgc));
+        g_dgc.ops = &winarm_dgc_ops;
+        g_dcl.ops = &winarm_dcl_gl_ops;
+        qemu_console_set_display_gl_ctx(con, &g_dgc);
+        register_displaychangelistener(&g_dcl);
+        g_dcl_registered = true;
+        log_msg("winarm_attach_console: Metal 3D GL DisplayChangeListener + DisplayGLCtx attached");
+        return 0;
+    }
+#endif
+
+    g_dcl.ops = &winarm_dcl_ops;
     register_displaychangelistener(&g_dcl);
     g_dcl_registered = true;
-    log_msg("winarm_attach_console: Metal DisplayChangeListener attached");
+    log_msg("winarm_attach_console: Metal 2D DisplayChangeListener attached");
     return 0;
 }
 
 void winarm_detach_console(void)
 {
+    gl_unblock_now();
+    if (g_gl_unblock_timer) {
+        timer_free(g_gl_unblock_timer);
+        g_gl_unblock_timer = NULL;
+    }
     if (g_dcl_registered) {
         unregister_displaychangelistener(&g_dcl);
         g_dcl_registered = false;
     }
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL) && defined(__APPLE__)
+    iosurface_destroy();
+    if (g_gls) {
+        qemu_gl_fini_shader(g_gls);
+        g_gls = NULL;
+    }
+    if (g_primary_gl_ctx && qemu_egl_display) {
+        eglDestroyContext(qemu_egl_display, g_primary_gl_ctx);
+        g_primary_gl_ctx = NULL;
+    }
+#endif
     if (g_drain_bh) {
         qemu_bh_delete(g_drain_bh);
         g_drain_bh = NULL;
@@ -436,6 +856,20 @@ void winarm_detach_console(void)
         g_q_head = (g_q_head + 1) % WINARM_EVENT_CAP;
     }
     qemu_mutex_unlock(&g_evt_lock);
+}
+
+void winarm_gl_frame_done(void)
+{
+    WinARMEvent evt = { .kind = EVT_GL_FRAME_DONE };
+    enqueue_event(evt);
+}
+
+void winarm_gl_set_paused(bool paused)
+{
+    __atomic_store_n(&g_gl_paused, paused, __ATOMIC_RELEASE);
+    if (paused) {
+        winarm_gl_frame_done();
+    }
 }
 
 void winarm_set_refresh_hz(int target_fps)

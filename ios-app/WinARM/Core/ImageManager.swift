@@ -43,6 +43,13 @@ final class ImageManager: NSObject, ObservableObject, URLSessionDownloadDelegate
 
     static let presets: [DownloadPreset] = [
         DownloadPreset(
+            id: "ios-gpu-3d",
+            title: "WinARM 3D GPU Drivers ARM64X",
+            subtitle: "viogpu3d WDDM + Neptune (D3D11) + Venus (Vulkan) + автоустановщик",
+            fileName: "ios_gpu_drivers_arm64.iso",
+            url: URL(string: "https://github.com/PRO100TIMKA/WinARM-iOS/releases/download/latest/ios_gpu_drivers_arm64.iso")!
+        ),
+        DownloadPreset(
             id: "virtio-win",
             title: "virtio-win 0.1.302 ARM64",
             subtitle: "Официальные драйверы VirtIO (8.3 MB): Blk, Net, GPU-2D, Input, Sound",
@@ -51,10 +58,10 @@ final class ImageManager: NSObject, ObservableObject, URLSessionDownloadDelegate
         ),
         DownloadPreset(
             id: "utm-guest-tools",
-            title: "Guest Tools 0.1.274 ARM64",
-            subtitle: "Расширенный пакет UTM (144 MB): VirtIO + буфер обмена + WebDAV",
-            fileName: "utm-guest-tools-0.1.274.iso",
-            url: URL(string: "https://github.com/utmapp/qemu/releases/download/v10.0.12-utm/utm-guest-tools-0.1.274.iso")!
+            title: "Guest Tools 0.1.276 ARM64 (viogpu3d v0.6)",
+            subtitle: "Подписанный пакет UTM (146 MB): VirtIO + viogpu3d + буфер обмена",
+            fileName: "utm-guest-tools-0.1.276.iso",
+            url: URL(string: "https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/utm-guest-tools-0.1.276.iso")!
         ),
     ]
 

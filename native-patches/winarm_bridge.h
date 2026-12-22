@@ -19,6 +19,14 @@ typedef enum WinARMMouseButton {
     WINARM_BTN_EXTRA = 6,
 } WinARMMouseButton;
 
+typedef enum WinARMGLScanoutKind {
+    WINARM_SCANOUT_NONE = 0,
+    /* native_handle is an id<MTLTexture> (unretained during callback; host must retain). */
+    WINARM_SCANOUT_METAL_TEXTURE = 1,
+    /* native_handle is an IOSurfaceRef owned by bridge (host must CFRetain during callback). */
+    WINARM_SCANOUT_IOSURFACE = 2,
+} WinARMGLScanoutKind;
+
 typedef struct WinARMCallbacks {
     void *ctx;
     /* Called on QEMU main thread when framebuffer dimensions or format change. */
@@ -30,6 +38,19 @@ typedef struct WinARMCallbacks {
                               int full_height,
                               int stride,
                               int x, int y, int w, int h);
+    /* Called on QEMU main thread when a 3D hardware scanout is bound (or disabled when kind == NONE). */
+    void (*on_gl_scanout)(void *ctx,
+                          int kind,
+                          void *native_handle,
+                          uint32_t backing_width,
+                          uint32_t backing_height,
+                          uint32_t x, uint32_t y,
+                          uint32_t w, uint32_t h,
+                          bool y_0_top);
+    /* Called on QEMU main thread when a 3D scanout dirty rect is ready to present. */
+    void (*on_gl_update)(void *ctx,
+                         uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h);
     /* Called when guest cursor image changes (BGRA/ARGB 32-bit pixels). */
     void (*on_cursor_define)(void *ctx,
                              const uint32_t *argb_data,
@@ -55,11 +76,21 @@ typedef struct WinARMCallbacks {
 /* Host-side registration (safe before qemu_init). */
 void winarm_set_callbacks(const WinARMCallbacks *cb);
 
-/* Attach DisplayChangeListener + BH input queue after qemu_init, before qemu_main_loop. */
+/* Initialize ANGLE Metal EGL display and set display_opengl = DISPLAY_GL_MODE_ES.
+ * MUST be called before qemu_init() when starting a 3D display device (virtio-ramfb-gl / virtio-gpu-gl-pci). */
+int winarm_init_gl_display(void);
+
+/* Attach DisplayChangeListener + DisplayGLCtx + BH input queue after qemu_init, before qemu_main_loop. */
 int winarm_attach_console(int target_fps);
 
 /* Detach DisplayChangeListener before qemu_cleanup. */
 void winarm_detach_console(void);
+
+/* Notify bridge that the host Metal command buffer finished presenting the current GL frame. */
+void winarm_gl_frame_done(void);
+
+/* Tell bridge whether the iOS app is backgrounded/paused (unblocks GL immediately to avoid guest TDR). */
+void winarm_gl_set_paused(bool paused);
 
 /* Update display refresh interval dynamically (e.g. 60 or 120 Hz). */
 void winarm_set_refresh_hz(int target_fps);
@@ -86,7 +117,7 @@ void winarm_audio_dispatch(const void *data,
                            bool is_float,
                            bool is_signed);
 
-/* Query bridge ABI version (returns 1). */
+/* Query bridge ABI version (returns 2). */
 int winarm_bridge_version(void);
 
 #ifdef __cplusplus

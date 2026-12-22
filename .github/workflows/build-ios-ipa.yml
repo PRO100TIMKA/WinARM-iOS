@@ -20,6 +20,16 @@ on:
         description: "GitHub runner image (macos-15-intel recommended; macos-15 arm64 may queue)"
         required: false
         default: "macos-15-intel"
+      enable_3d:
+        description: "Build full Metal 3D stack (ANGLE + MoltenVK + virglrenderer + optional DXMT)"
+        required: false
+        type: boolean
+        default: true
+      enable_dxmt:
+        description: "Build LLVM 15 IR-only + DXMT (D3D11 -> Metal for Neptune)"
+        required: false
+        type: boolean
+        default: true
       force_rebuild_qemu:
         description: "Force rebuild QEMU iOS sysroot (ignore cache)"
         required: false
@@ -31,15 +41,15 @@ permissions:
 
 jobs:
   build-ios:
-    name: WinARM Release IPA
+    name: WinARM Release IPA (Metal 3D)
     runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
-    timeout-minutes: 90
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached QEMU iOS arm64 sysroot
+      - name: Restore cached final QEMU 3D sysroot
         id: cache-sysroot
         if: ${{ github.event.inputs.force_rebuild_qemu != true }}
         uses: actions/cache@v4
@@ -47,17 +57,20 @@ jobs:
           path: |
             ios-app/Sysroot
             build-ios-arm64/prefix
-          key: winarm-sysroot-ios-arm64-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
+          key: winarm-sysroot-ios-arm64-3d-${{ github.event.inputs.enable_3d != false && '1' || '0' }}-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
           restore-keys: |
-            winarm-sysroot-ios-arm64-
+            winarm-sysroot-ios-arm64-3d-${{ github.event.inputs.enable_3d != false && '1' || '0' }}-
 
-      - name: Restore cached deps prefix (speeds up QEMU/Swift iteration)
-        id: cache-prefix
+      - name: Restore cached GPU deps prefix (ANGLE + MoltenVK + virglrenderer + DXMT)
+        id: cache-gpu-prefix
         if: ${{ steps.cache-sysroot.outputs.cache-hit != 'true' && github.event.inputs.force_rebuild_qemu != true }}
         uses: actions/cache/restore@v4
         with:
           path: build-ios-arm64/prefix
-          key: winarm-deps-prefix-ios-arm64-v1
+          key: winarm-gpu-prefix-ios-arm64-v1-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
+          restore-keys: |
+            winarm-gpu-prefix-ios-arm64-v1-
+            winarm-deps-prefix-ios-arm64-v1
 
       - name: Install build tools (fast pip/binary tools, avoid slow brew source builds)
         run: |
@@ -68,8 +81,8 @@ jobs:
             done
             python3 -m pip install --break-system-packages --user meson ninja six pyparsing pyyaml setuptools distlib mako packaging 2>/dev/null \
               || python3 -m pip install --user meson ninja six pyparsing pyyaml setuptools distlib mako packaging
-            export PATH="$HOME/Library/Python/$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin:$HOME/.local/bin:$PATH"
-            echo "$HOME/Library/Python/$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin" >> "$GITHUB_PATH"
+            PYBIN="$HOME/Library/Python/$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin"
+            echo "$PYBIN" >> "$GITHUB_PATH"
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
             MISSING_BREW=""
             command -v pkg-config >/dev/null 2>&1 || MISSING_BREW="$MISSING_BREW pkg-config"
@@ -89,29 +102,49 @@ jobs:
           xcodebuild -version
           xcodegen --version
 
-      - name: Cross-compile QEMU 10.0.12 (aarch64-softmmu) + EDK2 for iOS arm64
+      - name: Cross-compile QEMU 10.0.12 + Metal 3D stack (ANGLE + MoltenVK + DXMT + virglrenderer)
         if: steps.cache-sysroot.outputs.cache-hit != 'true'
+        env:
+          ENABLE_3D: ${{ github.event.inputs.enable_3d != false && '1' || '0' }}
+          ENABLE_DXMT: ${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
         run: |
           chmod +x scripts/build_qemu_ios.sh
           ./scripts/build_qemu_ios.sh
 
-      - name: Save deps prefix cache (even if later step fails)
-        if: ${{ always() && steps.cache-prefix.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libucontext.a') != '' }}
+      - name: Save GPU deps prefix cache (for fast iteration even if later steps fail)
+        if: ${{ always() && steps.cache-sysroot.outputs.cache-hit != 'true' && steps.cache-gpu-prefix.outputs.cache-hit != 'true' && hashFiles('build-ios-arm64/prefix/lib/libvirglrenderer.1.dylib') != '' }}
         uses: actions/cache/save@v4
         with:
           path: build-ios-arm64/prefix
-          key: winarm-deps-prefix-ios-arm64-v1
+          key: winarm-gpu-prefix-ios-arm64-v1-dxmt-${{ github.event.inputs.enable_dxmt != false && '1' || '0' }}
 
-      - name: Verify staged QEMU sysroot
+      - name: Verify staged QEMU + 3D sysroot
+        env:
+          ENABLE_3D: ${{ github.event.inputs.enable_3d != false && '1' || '0' }}
         run: |
           ls -lh ios-app/Sysroot/lib/ ios-app/Sysroot/firmware/
           test -f ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib
           test -f ios-app/Sysroot/firmware/edk2-aarch64-code.fd
+          if [ "$ENABLE_3D" = "1" ]; then
+            test -f ios-app/Sysroot/lib/libvirglrenderer.1.dylib
+            test -f ios-app/Sysroot/lib/libvulkan.1.dylib
+            test -f ios-app/Sysroot/lib/libepoxy.0.dylib
+            test -d ios-app/Sysroot/Frameworks/MoltenVK.framework
+            test -f ios-app/Sysroot/vulkan/icd.d/MoltenVK_icd.json
+            ls -lh ios-app/Sysroot/Frameworks/ ios-app/Sysroot/vulkan/icd.d/
+          fi
           echo "Checking every @rpath dependency is bundled:"
           for f in ios-app/Sysroot/lib/*.dylib; do
             otool -L "$f" | tail -n +2 | awk '{print $1}' | while read -r dep; do
               case "$dep" in
                 /usr/lib/*|/System/*) ;;
+                @rpath/*.framework/*)
+                  fw="$(echo "$dep" | sed -E 's|^@rpath/([^/]+\.framework)/.*|\1|')"
+                  if [ ! -d "ios-app/Sysroot/Frameworks/$fw" ]; then
+                    echo "ERROR: Missing runtime framework $fw required by $(basename "$f")" >&2
+                    exit 1
+                  fi
+                  ;;
                 @rpath/*)
                   base="$(basename "$dep")"
                   if [ ! -f "ios-app/Sysroot/lib/$base" ]; then
@@ -130,7 +163,7 @@ jobs:
         working-directory: ios-app
         run: xcodegen generate --spec project.yml
 
-      - name: Archive, ad-hoc sign with entitlements, and package WinARM.ipa
+      - name: Build, ad-hoc sign with entitlements, and package WinARM.ipa
         working-directory: ios-app
         run: |
           PROJECT_NAME="WinARM"
@@ -173,17 +206,22 @@ jobs:
           mkdir -p "Payload/${APP_NAME}.app/Frameworks" "Payload/${APP_NAME}.app/Firmware" && \
           cp -f "Sysroot/lib/"*.dylib "Payload/${APP_NAME}.app/Frameworks/" && \
           chmod 755 "Payload/${APP_NAME}.app/Frameworks/"*.dylib && \
+          if [ -d "Sysroot/Frameworks" ] && [ -n "$(ls -A Sysroot/Frameworks 2>/dev/null)" ]; then
+            cp -a "Sysroot/Frameworks/"*.framework "Payload/${APP_NAME}.app/Frameworks/"
+          fi && \
+          if [ -d "Sysroot/vulkan/icd.d" ] && [ -n "$(ls -A Sysroot/vulkan/icd.d 2>/dev/null)" ]; then
+            mkdir -p "Payload/${APP_NAME}.app/vulkan/icd.d"
+            cp -f "Sysroot/vulkan/icd.d/"*.json "Payload/${APP_NAME}.app/vulkan/icd.d/"
+          fi && \
           gzip -9 -c "Sysroot/firmware/edk2-aarch64-code.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-aarch64-code.fd.gz" && \
           gzip -9 -c "Sysroot/firmware/edk2-arm-vars.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-arm-vars.fd.gz" && \
           ( [ -f "Sysroot/firmware/efi-virtio.rom" ] && cp -f "Sysroot/firmware/efi-virtio.rom" "Payload/${APP_NAME}.app/Firmware/" || true ) && \
           plutil -lint "Payload/${APP_NAME}.app/Info.plist" && \
-          plutil -p "Payload/${APP_NAME}.app/Info.plist" | head -n 45 && \
           xattr -cr "Payload/${APP_NAME}.app" && \
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
             find "Payload/${APP_NAME}.app/Frameworks" -maxdepth 1 \( -name "*.dylib" -o -name "*.framework" \) -exec codesign -f -s - {} \;
           fi && \
           xattr -cr "Payload/${APP_NAME}.app" && \
-          ls -la "Payload/${APP_NAME}.app/" && \
           if ! codesign -f -s - --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app"; then
             echo "Retrying ad-hoc signing with --deep (for Xcode 16.4 default.metallib subcomponent)..."
             codesign -f -s - --deep --entitlements /tmp/app_entitlements.plist "Payload/${APP_NAME}.app"
@@ -221,7 +259,7 @@ jobs:
           ls -lh "${APP_NAME}.ipa"
           shasum -a 256 "${APP_NAME}.ipa"
           echo "=== IPA bundle verification ==="
-          unzip -l "${APP_NAME}.ipa" | head -n 35
+          unzip -l "${APP_NAME}.ipa" | head -n 45
 
       - name: Upload WinARM.ipa artifact
         uses: actions/upload-artifact@v4
@@ -237,7 +275,8 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: WinARM iOS Build (${{ github.sha }})
           body: |
-            Automated unsigned/ad-hoc signed **WinARM.ipa** build containing QEMU 10.0.12 (`aarch64-softmmu`, TCG + iOS 26 TXM `brk #0x69`) and EDK2 ARM64 UEFI firmware.
+            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, TCG + iOS 26 TXM `brk #0x69`), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), and EDK2 ARM64 UEFI firmware.
+            Guest 3D drivers: **`ios_gpu_drivers_arm64.iso`** (attached by the Windows guest-drivers workflow).
             Entitlements: `increased-memory-limit`, `extended-virtual-addressing`, `network.client`.
           files: ios-app/WinARM.ipa
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}

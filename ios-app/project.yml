@@ -48,6 +48,7 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: CryptoKit.framework
       - sdk: GameController.framework
+      - sdk: IOSurface.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: Network.framework

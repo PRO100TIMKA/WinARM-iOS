@@ -35,11 +35,20 @@ struct VMSettingsView: View {
                     Stepper("TCG TB-кэш: \(vm.tbSizeMB) MB", value: $vm.tbSizeMB, in: 128...1024, step: 128)
                 }
 
-                Section("Экран и Metal") {
+                Section("Экран и Metal 3D") {
                     Picker("Видеоадаптер", selection: $vm.displayMode) {
                         ForEach(DisplayDeviceMode.allCases) { m in
                             Text(m.displayName).tag(m)
                         }
+                    }
+                    if vm.displayMode.is3D {
+                        Picker("Hostmem (Shared VRAM)", selection: $vm.gpuHostmemMB) {
+                            Text("128 MB (минимум ОЗУ)").tag(128)
+                            Text("256 MB (баланс iPhone 17)").tag(256)
+                            Text("512 MB (риск Jetsam)").tag(512)
+                        }
+                        Toggle("Venus (Vulkan → MoltenVK)", isOn: $vm.enableVenus)
+                        Toggle("Neptune (D3D11 → DXMT Metal)", isOn: $vm.enableNeptune)
                     }
                     Picker("Разрешение", selection: Binding(
                         get: { ResolutionPreset.presets.first { $0.width == vm.displayWidth && $0.height == vm.displayHeight } ?? ResolutionPreset.presets[0] },

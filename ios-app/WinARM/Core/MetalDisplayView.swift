@@ -1,23 +1,48 @@
 import Foundation
 import Metal
 import MetalKit
+import IOSurface
 import SwiftUI
+
+enum DisplayBackendKind: String {
+    case software2D = "2D"
+    case metalZeroCopy = "Metal 3D"
+    case iosurfaceZeroCopy = "IOSurface GL"
+}
 
 struct FramebufferStats {
     let width: Int
     let height: Int
     let fps: Int
     let updates: Int
+    let backend: DisplayBackendKind
 }
 
 final class MetalFramebuffer {
     private let lock = NSLock()
+
+    // 2D software framebuffer fallback (ramfb / virtio-ramfb)
     private var stagingBGRA = Data()
     private var width: Int = 0
     private var height: Int = 0
     private var dirtyRect: (x: Int, y: Int, w: Int, h: Int)? = nil
     private var fullDirty: Bool = false
 
+    // 3D zero-copy scanout (MoltenVK / DXMT MTLTexture OR ANGLE IOSurface)
+    private var nativeMetalTexture: MTLTexture? = nil
+    private var nativeIOSurface: IOSurfaceRef? = nil
+    private var nativeIOSurfaceDirty: Bool = false
+    private var nativeBackingW: Int = 0
+    private var nativeBackingH: Int = 0
+    private var nativeCropX: Int = 0
+    private var nativeCropY: Int = 0
+    private var nativeCropW: Int = 0
+    private var nativeCropH: Int = 0
+    private var nativeY0Top: Bool = true
+    private var pendingGLComplete: Bool = false
+    private var activeBackend: DisplayBackendKind = .software2D
+
+    // Hardware cursor overlay
     private var cursorPixels = Data()
     private var cursorW: Int = 0
     private var cursorH: Int = 0
@@ -28,9 +53,13 @@ final class MetalFramebuffer {
     private var cursorVisible: Bool = false
     private var cursorImageDirty: Bool = false
 
+    // Telemetry
     private var updatesThisSec: Int = 0
     private var presentedThisSec: Int = 0
     private var totalUpdates: Int = 0
+
+    // Callback to release QEMU's graphic_hw_gl_block once Metal finishes presenting
+    var onGLFramePresented: (() -> Void)?
 
     func resize(width newW: Int, height newH: Int) {
         guard newW > 0, newH > 0 else { return }
@@ -76,8 +105,83 @@ final class MetalFramebuffer {
             } else {
                 dirtyRect = (clampedX, clampedY, clampedW, clampedH)
             }
+            if nativeMetalTexture == nil && nativeIOSurface == nil {
+                activeBackend = .software2D
+            }
             updatesThisSec += 1
             totalUpdates += 1
+        }
+        lock.unlock()
+    }
+
+    func setNativeMetalTexture(_ texture: MTLTexture?,
+                               backingWidth: Int, backingHeight: Int,
+                               x: Int, y: Int, w: Int, h: Int,
+                               y0Top: Bool) {
+        lock.lock()
+        nativeIOSurface = nil
+        nativeIOSurfaceDirty = false
+        nativeMetalTexture = texture
+        if texture != nil {
+            nativeBackingW = max(1, backingWidth)
+            nativeBackingH = max(1, backingHeight)
+            nativeCropX = max(0, x)
+            nativeCropY = max(0, y)
+            nativeCropW = max(1, w)
+            nativeCropH = max(1, h)
+            nativeY0Top = y0Top
+            width = nativeCropW
+            height = nativeCropH
+            activeBackend = .metalZeroCopy
+            updatesThisSec += 1
+            totalUpdates += 1
+        } else {
+            activeBackend = .software2D
+        }
+        lock.unlock()
+    }
+
+    func setIOSurface(_ surface: IOSurfaceRef?,
+                      backingWidth: Int, backingHeight: Int,
+                      x: Int, y: Int, w: Int, h: Int,
+                      y0Top: Bool) {
+        lock.lock()
+        nativeMetalTexture = nil
+        nativeIOSurface = surface
+        nativeIOSurfaceDirty = (surface != nil)
+        if surface != nil {
+            nativeBackingW = max(1, backingWidth)
+            nativeBackingH = max(1, backingHeight)
+            nativeCropX = max(0, x)
+            nativeCropY = max(0, y)
+            nativeCropW = max(1, w)
+            nativeCropH = max(1, h)
+            nativeY0Top = y0Top
+            width = nativeCropW
+            height = nativeCropH
+            activeBackend = .iosurfaceZeroCopy
+            updatesThisSec += 1
+            totalUpdates += 1
+        } else {
+            activeBackend = .software2D
+        }
+        lock.unlock()
+    }
+
+    func markGLUpdate() {
+        lock.lock()
+        pendingGLComplete = true
+        updatesThisSec += 1
+        totalUpdates += 1
+        lock.unlock()
+    }
+
+    func clearTransientGPUResources() {
+        lock.lock()
+        nativeIOSurfaceDirty = (nativeIOSurface != nil)
+        fullDirty = (width > 0 && height > 0)
+        if width > 0 && height > 0 {
+            dirtyRect = (0, 0, width, height)
         }
         lock.unlock()
     }
@@ -116,47 +220,39 @@ final class MetalFramebuffer {
 
     func takeStatsSnapshot() -> FramebufferStats {
         lock.lock()
-        let snap = FramebufferStats(width: width, height: height, fps: presentedThisSec, updates: totalUpdates)
+        let snap = FramebufferStats(
+            width: width,
+            height: height,
+            fps: presentedThisSec,
+            updates: totalUpdates,
+            backend: activeBackend
+        )
         presentedThisSec = 0
         updatesThisSec = 0
         lock.unlock()
         return snap
     }
 
-    func uploadIfDirty(device: MTLDevice,
-                       fbTexture: inout MTLTexture?,
-                       cursorTexture: inout MTLTexture?) -> (fbSize: (Int, Int), cursorRect: (x: Int, y: Int, w: Int, h: Int, visible: Bool)) {
+    struct PreparedFrame {
+        let texture: MTLTexture?
+        let is3D: Bool
+        let fbSize: (Int, Int)
+        let uvRect: SIMD4<Float>
+        let cursorRect: (x: Int, y: Int, w: Int, h: Int, visible: Bool)
+        let shouldSignalGLDone: Bool
+    }
+
+    func prepareFrame(device: MTLDevice,
+                      swTexture: inout MTLTexture?,
+                      ioSurfaceTexture: inout MTLTexture?,
+                      cursorTexture: inout MTLTexture?) -> PreparedFrame {
         lock.lock()
         defer { lock.unlock() }
 
-        if width > 0 && height > 0 {
-            let needAlloc = (fbTexture == nil || fbTexture!.width != width || fbTexture!.height != height)
-            if needAlloc {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .bgra8Unorm,
-                    width: width,
-                    height: height,
-                    mipmapped: false
-                )
-                desc.usage = [.shaderRead]
-                fbTexture = device.makeTexture(descriptor: desc)
-                fullDirty = true
-            }
-            if let tex = fbTexture, let dirty = dirtyRect {
-                let region = fullDirty
-                    ? MTLRegionMake2D(0, 0, width, height)
-                    : MTLRegionMake2D(dirty.x, dirty.y, dirty.w, dirty.h)
-                let dstStride = width * 4
-                stagingBGRA.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    let offset = region.origin.y * dstStride + region.origin.x * 4
-                    tex.replace(region: region, mipmapLevel: 0, withBytes: base.advanced(by: offset), bytesPerRow: dstStride)
-                }
-                dirtyRect = nil
-                fullDirty = false
-            }
-        }
+        let signalGL = pendingGLComplete
+        pendingGLComplete = false
 
+        // Update hardware cursor texture if dirty
         if cursorImageDirty && cursorW > 0 && cursorH > 0 {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
@@ -175,32 +271,174 @@ final class MetalFramebuffer {
             }
             cursorImageDirty = false
         }
+        let curInfo = (cursorX - cursorHotX, cursorY - cursorHotY, cursorW, cursorH, cursorVisible)
 
-        return ((width, height), (cursorX - cursorHotX, cursorY - cursorHotY, cursorW, cursorH, cursorVisible))
+        // Path 1: Zero-copy native Metal texture (MoltenVK / DXMT)
+        if let tex = nativeMetalTexture {
+            let bw = Float(max(1, nativeBackingW))
+            let bh = Float(max(1, nativeBackingH))
+            let u0 = Float(nativeCropX) / bw
+            let uW = Float(nativeCropW) / bw
+            let v0: Float
+            let vH: Float
+            if nativeY0Top {
+                v0 = Float(nativeCropY) / bh
+                vH = Float(nativeCropH) / bh
+            } else {
+                v0 = Float(nativeCropY + nativeCropH) / bh
+                vH = -Float(nativeCropH) / bh
+            }
+            return PreparedFrame(
+                texture: tex,
+                is3D: true,
+                fbSize: (nativeCropW, nativeCropH),
+                uvRect: SIMD4<Float>(u0, v0, uW, vH),
+                cursorRect: curInfo,
+                shouldSignalGLDone: signalGL
+            )
+        }
+
+        // Path 2: Zero-copy ANGLE IOSurface -> MTLTexture
+        if let surf = nativeIOSurface {
+            let sw = IOSurfaceGetWidth(surf)
+            let sh = IOSurfaceGetHeight(surf)
+            if nativeIOSurfaceDirty || ioSurfaceTexture == nil ||
+               ioSurfaceTexture!.width != sw || ioSurfaceTexture!.height != sh {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm,
+                    width: max(1, sw),
+                    height: max(1, sh),
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead]
+                desc.storageMode = .shared
+                ioSurfaceTexture = device.makeTexture(descriptor: desc, iosurface: surf, plane: 0)
+                nativeIOSurfaceDirty = false
+            }
+            if let tex = ioSurfaceTexture {
+                let bw = Float(max(1, nativeBackingW))
+                let bh = Float(max(1, nativeBackingH))
+                let u0 = Float(nativeCropX) / bw
+                let uW = Float(nativeCropW) / bw
+                let v0 = nativeY0Top ? Float(nativeCropY) / bh : Float(nativeCropY + nativeCropH) / bh
+                let vH = nativeY0Top ? Float(nativeCropH) / bh : -Float(nativeCropH) / bh
+                return PreparedFrame(
+                    texture: tex,
+                    is3D: true,
+                    fbSize: (nativeCropW, nativeCropH),
+                    uvRect: SIMD4<Float>(u0, v0, uW, vH),
+                    cursorRect: curInfo,
+                    shouldSignalGLDone: signalGL
+                )
+            }
+        }
+
+        // Path 3: 2D software BGRA framebuffer (ramfb / virtio-ramfb)
+        if width > 0 && height > 0 {
+            let needAlloc = (swTexture == nil || swTexture!.width != width || swTexture!.height != height)
+            if needAlloc {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm,
+                    width: width,
+                    height: height,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead]
+                swTexture = device.makeTexture(descriptor: desc)
+                fullDirty = true
+            }
+            if let tex = swTexture, let dirty = dirtyRect {
+                let region = fullDirty
+                    ? MTLRegionMake2D(0, 0, width, height)
+                    : MTLRegionMake2D(dirty.x, dirty.y, dirty.w, dirty.h)
+                let dstStride = width * 4
+                stagingBGRA.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    let offset = region.origin.y * dstStride + region.origin.x * 4
+                    tex.replace(region: region, mipmapLevel: 0, withBytes: base.advanced(by: offset), bytesPerRow: dstStride)
+                }
+                dirtyRect = nil
+                fullDirty = false
+            }
+        }
+
+        return PreparedFrame(
+            texture: swTexture,
+            is3D: false,
+            fbSize: (width, height),
+            uvRect: SIMD4<Float>(0, 0, 1, 1),
+            cursorRect: curInfo,
+            shouldSignalGLDone: signalGL
+        )
     }
 }
 
 struct QuadUniforms {
     var rect: SIMD4<Float>
+    var uvRect: SIMD4<Float>
 }
 
 final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
     private let framebuffer: MetalFramebuffer
     private var device: MTLDevice?
     private var commandQueue: MTLCommandQueue?
-    private var fbPipeline: MTLRenderPipelineState?
+    private var fb2DPipeline: MTLRenderPipelineState?
+    private var fb3DPipeline: MTLRenderPipelineState?
     private var cursorPipeline: MTLRenderPipelineState?
-    private var fbTexture: MTLTexture?
+    private var swTexture: MTLTexture?
+    private var ioSurfaceTexture: MTLTexture?
     private var cursorTexture: MTLTexture?
     private var lastViewport: CGRect = .zero
+    private weak var attachedView: MTKView?
+    private var isPausedForBackground = false
     var onViewportUpdate: ((CGRect) -> Void)?
 
     init(framebuffer: MetalFramebuffer) {
         self.framebuffer = framebuffer
         super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleEnterForeground),
+            name: UIApplication.willEnterForegroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleMemoryWarning),
+            name: UIApplication.didReceiveMemoryWarningNotification, object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleEnterBackground() {
+        isPausedForBackground = true
+        attachedView?.isPaused = true
+        releaseTransientCaches()
+    }
+
+    @objc private func handleEnterForeground() {
+        isPausedForBackground = false
+        attachedView?.isPaused = false
+    }
+
+    @objc private func handleMemoryWarning() {
+        releaseTransientCaches()
+    }
+
+    private func releaseTransientCaches() {
+        swTexture = nil
+        ioSurfaceTexture = nil
+        cursorTexture = nil
+        attachedView?.releaseDrawables()
+        framebuffer.clearTransientGPUResources()
     }
 
     func attach(to view: MTKView) {
+        attachedView = view
         guard let dev = view.device ?? MTLCreateSystemDefaultDevice() else { return }
         device = dev
         view.device = dev
@@ -215,15 +453,23 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
 
         guard let lib = dev.makeDefaultLibrary(),
               let vs = lib.makeFunction(name: "winarm_vertex"),
-              let fs = lib.makeFunction(name: "winarm_fragment_bgra"),
+              let fs2D = lib.makeFunction(name: "winarm_fragment_bgra"),
+              let fs3D = lib.makeFunction(name: "winarm_fragment_scanout_3d"),
               let cfs = lib.makeFunction(name: "winarm_fragment_cursor") else {
             return
         }
-        let pd = MTLRenderPipelineDescriptor()
-        pd.vertexFunction = vs
-        pd.fragmentFunction = fs
-        pd.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        fbPipeline = try? dev.makeRenderPipelineState(descriptor: pd)
+
+        let pd2D = MTLRenderPipelineDescriptor()
+        pd2D.vertexFunction = vs
+        pd2D.fragmentFunction = fs2D
+        pd2D.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        fb2DPipeline = try? dev.makeRenderPipelineState(descriptor: pd2D)
+
+        let pd3D = MTLRenderPipelineDescriptor()
+        pd3D.vertexFunction = vs
+        pd3D.fragmentFunction = fs3D
+        pd3D.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        fb3DPipeline = try? dev.makeRenderPipelineState(descriptor: pd3D)
 
         let cpd = MTLRenderPipelineDescriptor()
         cpd.vertexFunction = vs
@@ -240,9 +486,11 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        if isPausedForBackground { return }
         guard let dev = device,
               let queue = commandQueue,
-              let fbPipe = fbPipeline,
+              let fb2D = fb2DPipeline,
+              let fb3D = fb3DPipeline,
               let rpd = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
               let cmdBuf = queue.makeCommandBuffer(),
@@ -250,11 +498,17 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
             return
         }
 
-        let uploaded = framebuffer.uploadIfDirty(device: dev, fbTexture: &fbTexture, cursorTexture: &cursorTexture)
+        let frame = framebuffer.prepareFrame(
+            device: dev,
+            swTexture: &swTexture,
+            ioSurfaceTexture: &ioSurfaceTexture,
+            cursorTexture: &cursorTexture
+        )
+
         let vw = max(1.0, Float(view.drawableSize.width))
         let vh = max(1.0, Float(view.drawableSize.height))
-        let gw = Float(max(1, uploaded.fbSize.0))
-        let gh = Float(max(1, uploaded.fbSize.1))
+        let gw = Float(max(1, frame.fbSize.0))
+        let gh = Float(max(1, frame.fbSize.1))
 
         let viewAspect = vw / vh
         let guestAspect = gw / gh
@@ -287,26 +541,32 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
             onViewportUpdate?(vpRect)
         }
 
-        if let tex = fbTexture {
-            var u = QuadUniforms(rect: SIMD4<Float>(ndcX, ndcY, ndcW, ndcH))
-            enc.setRenderPipelineState(fbPipe)
+        if let tex = frame.texture {
+            var u = QuadUniforms(
+                rect: SIMD4<Float>(ndcX, ndcY, ndcW, ndcH),
+                uvRect: frame.uvRect
+            )
+            enc.setRenderPipelineState(frame.is3D ? fb3D : fb2D)
             enc.setVertexBytes(&u, length: MemoryLayout<QuadUniforms>.stride, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        let cur = uploaded.cursorRect
+        let cur = frame.cursorRect
         if cur.visible, let cPipe = cursorPipeline, let cTex = cursorTexture, cur.w > 0, cur.h > 0 {
             let cxNorm = Float(cur.x) / gw
             let cyNorm = Float(cur.y) / gh
             let cwNorm = Float(cur.w) / gw
             let chNorm = Float(cur.h) / gh
-            var cu = QuadUniforms(rect: SIMD4<Float>(
-                ndcX + cxNorm * ndcW,
-                ndcY + (1.0 - cyNorm - chNorm) * ndcH,
-                cwNorm * ndcW,
-                chNorm * ndcH
-            ))
+            var cu = QuadUniforms(
+                rect: SIMD4<Float>(
+                    ndcX + cxNorm * ndcW,
+                    ndcY + (1.0 - cyNorm - chNorm) * ndcH,
+                    cwNorm * ndcW,
+                    chNorm * ndcH
+                ),
+                uvRect: SIMD4<Float>(0, 0, 1, 1)
+            )
             enc.setRenderPipelineState(cPipe)
             enc.setVertexBytes(&cu, length: MemoryLayout<QuadUniforms>.stride, index: 0)
             enc.setFragmentTexture(cTex, index: 0)
@@ -314,6 +574,15 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
         }
 
         enc.endEncoding()
+
+        if frame.shouldSignalGLDone {
+            let cb = framebuffer.onGLFramePresented
+            cmdBuf.addCompletedHandler { _ in
+                cb?()
+            }
+        }
+
+        // Never block main thread with waitUntilCompleted()
         cmdBuf.present(drawable)
         cmdBuf.commit()
         framebuffer.recordPresent()

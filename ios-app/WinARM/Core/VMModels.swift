@@ -26,13 +26,23 @@ enum StorageBus: String, Codable, CaseIterable, Identifiable {
 
 enum DisplayDeviceMode: String, Codable, CaseIterable, Identifiable {
     case virtioRamfb = "virtio-ramfb"
+    case virtioRamfbGL = "virtio-ramfb-gl"
     case virtioGpuPci = "virtio-gpu-pci"
+    case virtioGpuGLPci = "virtio-gpu-gl-pci"
     case ramfb = "ramfb"
     var id: String { rawValue }
+    var is3D: Bool {
+        switch self {
+        case .virtioRamfbGL, .virtioGpuGLPci: return true
+        default: return false
+        }
+    }
     var displayName: String {
         switch self {
-        case .virtioRamfb: return "VirtIO-RamFB (рекомендуется для Win11)"
-        case .virtioGpuPci: return "VirtIO-GPU PCI (после установки драйверов)"
+        case .virtioRamfb: return "VirtIO-RamFB 2D (стабильный для установки Win11)"
+        case .virtioRamfbGL: return "VirtIO-RamFB GL 3D (Metal: Venus + Neptune)"
+        case .virtioGpuPci: return "VirtIO-GPU PCI 2D (после драйверов)"
+        case .virtioGpuGLPci: return "VirtIO-GPU GL PCI 3D (после установки viogpu3d)"
         case .ramfb: return "RamFB (универсальный совместимый)"
         }
     }
@@ -120,6 +130,11 @@ struct VMConfig: Codable, Identifiable, Equatable {
     var targetFPS: Int = 60
     var dpiScalePercent: Int = 125
 
+    // 3D acceleration options (virtio-ramfb-gl / virtio-gpu-gl-pci)
+    var gpuHostmemMB: Int = 256
+    var enableVenus: Bool = true
+    var enableNeptune: Bool = true
+
     var networkMode: NetworkMode = .slirpE1000e
     var portForwards: [PortForwardRule] = []
     var enableAudio: Bool = true
@@ -138,6 +153,116 @@ struct VMConfig: Codable, Identifiable, Equatable {
     var createdAt: Date = Date()
     var lastRunAt: Date? = nil
 
+    init(
+        id: UUID = UUID(),
+        name: String = "Windows 11 ARM64",
+        cpuCores: Int = 4,
+        cpuProfile: CPUProfile = .maxImpdef,
+        ramMB: Int = 5120,
+        tbSizeMB: Int = 512,
+        diskSizeGB: Int = 64,
+        diskFormat: DiskFormat = .qcow2,
+        storageBus: StorageBus = .nvme,
+        diskFileName: String = "disk.qcow2",
+        efiVarsFileName: String = "efi_vars.fd",
+        displayMode: DisplayDeviceMode = .virtioRamfb,
+        displayWidth: Int = 1280,
+        displayHeight: Int = 720,
+        targetFPS: Int = 60,
+        dpiScalePercent: Int = 125,
+        gpuHostmemMB: Int = 256,
+        enableVenus: Bool = true,
+        enableNeptune: Bool = true,
+        networkMode: NetworkMode = .slirpE1000e,
+        portForwards: [PortForwardRule] = [],
+        enableAudio: Bool = true,
+        enableSharedFolderWebDAV: Bool = true,
+        enable9pShare: Bool = false,
+        useVirtIOInput: Bool = false,
+        enableGamepadMapping: Bool = true,
+        installISOFileName: String? = nil,
+        driversISOFileName: String? = nil,
+        unattendISOFileName: String? = nil,
+        bootFromISOFirst: Bool = true,
+        touchMode: TouchInputMode = .touchpad,
+        extraQEMUArgs: String = "",
+        createdAt: Date = Date(),
+        lastRunAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.cpuCores = cpuCores
+        self.cpuProfile = cpuProfile
+        self.ramMB = ramMB
+        self.tbSizeMB = tbSizeMB
+        self.diskSizeGB = diskSizeGB
+        self.diskFormat = diskFormat
+        self.storageBus = storageBus
+        self.diskFileName = diskFileName
+        self.efiVarsFileName = efiVarsFileName
+        self.displayMode = displayMode
+        self.displayWidth = displayWidth
+        self.displayHeight = displayHeight
+        self.targetFPS = targetFPS
+        self.dpiScalePercent = dpiScalePercent
+        self.gpuHostmemMB = gpuHostmemMB
+        self.enableVenus = enableVenus
+        self.enableNeptune = enableNeptune
+        self.networkMode = networkMode
+        self.portForwards = portForwards
+        self.enableAudio = enableAudio
+        self.enableSharedFolderWebDAV = enableSharedFolderWebDAV
+        self.enable9pShare = enable9pShare
+        self.useVirtIOInput = useVirtIOInput
+        self.enableGamepadMapping = enableGamepadMapping
+        self.installISOFileName = installISOFileName
+        self.driversISOFileName = driversISOFileName
+        self.unattendISOFileName = unattendISOFileName
+        self.bootFromISOFirst = bootFromISOFirst
+        self.touchMode = touchMode
+        self.extraQEMUArgs = extraQEMUArgs
+        self.createdAt = createdAt
+        self.lastRunAt = lastRunAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Windows 11 ARM64"
+        cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores) ?? 4
+        cpuProfile = try c.decodeIfPresent(CPUProfile.self, forKey: .cpuProfile) ?? .maxImpdef
+        ramMB = try c.decodeIfPresent(Int.self, forKey: .ramMB) ?? 4608
+        tbSizeMB = try c.decodeIfPresent(Int.self, forKey: .tbSizeMB) ?? 512
+        diskSizeGB = try c.decodeIfPresent(Int.self, forKey: .diskSizeGB) ?? 64
+        diskFormat = try c.decodeIfPresent(DiskFormat.self, forKey: .diskFormat) ?? .qcow2
+        storageBus = try c.decodeIfPresent(StorageBus.self, forKey: .storageBus) ?? .nvme
+        diskFileName = try c.decodeIfPresent(String.self, forKey: .diskFileName) ?? "disk.qcow2"
+        efiVarsFileName = try c.decodeIfPresent(String.self, forKey: .efiVarsFileName) ?? "efi_vars.fd"
+        displayMode = try c.decodeIfPresent(DisplayDeviceMode.self, forKey: .displayMode) ?? .virtioRamfb
+        displayWidth = try c.decodeIfPresent(Int.self, forKey: .displayWidth) ?? 1280
+        displayHeight = try c.decodeIfPresent(Int.self, forKey: .displayHeight) ?? 720
+        targetFPS = try c.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 60
+        dpiScalePercent = try c.decodeIfPresent(Int.self, forKey: .dpiScalePercent) ?? 125
+        gpuHostmemMB = try c.decodeIfPresent(Int.self, forKey: .gpuHostmemMB) ?? 256
+        enableVenus = try c.decodeIfPresent(Bool.self, forKey: .enableVenus) ?? true
+        enableNeptune = try c.decodeIfPresent(Bool.self, forKey: .enableNeptune) ?? true
+        networkMode = try c.decodeIfPresent(NetworkMode.self, forKey: .networkMode) ?? .slirpE1000e
+        portForwards = try c.decodeIfPresent([PortForwardRule].self, forKey: .portForwards) ?? []
+        enableAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true
+        enableSharedFolderWebDAV = try c.decodeIfPresent(Bool.self, forKey: .enableSharedFolderWebDAV) ?? true
+        enable9pShare = try c.decodeIfPresent(Bool.self, forKey: .enable9pShare) ?? false
+        useVirtIOInput = try c.decodeIfPresent(Bool.self, forKey: .useVirtIOInput) ?? false
+        enableGamepadMapping = try c.decodeIfPresent(Bool.self, forKey: .enableGamepadMapping) ?? true
+        installISOFileName = try c.decodeIfPresent(String.self, forKey: .installISOFileName)
+        driversISOFileName = try c.decodeIfPresent(String.self, forKey: .driversISOFileName)
+        unattendISOFileName = try c.decodeIfPresent(String.self, forKey: .unattendISOFileName)
+        bootFromISOFirst = try c.decodeIfPresent(Bool.self, forKey: .bootFromISOFirst) ?? true
+        touchMode = try c.decodeIfPresent(TouchInputMode.self, forKey: .touchMode) ?? .touchpad
+        extraQEMUArgs = try c.decodeIfPresent(String.self, forKey: .extraQEMUArgs) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        lastRunAt = try c.decodeIfPresent(Date.self, forKey: .lastRunAt)
+    }
+
     static func iPhone17ProMaxPreset(ramBudgetMB: Int) -> VMConfig {
         let safeRAM = max(2048, min(6144, (min(ramBudgetMB, 5632) / 512) * 512))
         return VMConfig(
@@ -148,13 +273,16 @@ struct VMConfig: Codable, Identifiable, Equatable {
             tbSizeMB: 512,
             diskSizeGB: 64,
             diskFormat: .qcow2,
-            storageBus: .nvme, // NVMe works immediately in Win11 Setup without F6 driver load!
+            storageBus: .nvme,
             displayMode: .virtioRamfb,
             displayWidth: 1280,
             displayHeight: 720,
             targetFPS: 120,
             dpiScalePercent: 125,
-            networkMode: .slirpE1000e, // Switches cleanly to VirtIO-Net after drivers install
+            gpuHostmemMB: 256,
+            enableVenus: true,
+            enableNeptune: true,
+            networkMode: .slirpE1000e,
             enableAudio: true,
             enableSharedFolderWebDAV: true,
             enable9pShare: false,
@@ -187,4 +315,5 @@ struct RuntimeStats: Equatable {
     var isRunning: Bool = false
     var availableRAMMB: Int = 0
     var jitLabel: String = "JIT OFF"
+    var renderBackend: String = "2D"
 }

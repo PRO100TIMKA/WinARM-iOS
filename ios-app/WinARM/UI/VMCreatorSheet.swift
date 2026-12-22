@@ -51,6 +51,15 @@ struct VMCreatorSheet: View {
                             Text(m.displayName).tag(m)
                         }
                     }
+                    if config.displayMode.is3D {
+                        Picker("Hostmem (Shared VRAM)", selection: $config.gpuHostmemMB) {
+                            Text("128 MB (минимум ОЗУ)").tag(128)
+                            Text("256 MB (баланс iPhone 17)").tag(256)
+                            Text("512 MB (риск Jetsam)").tag(512)
+                        }
+                        Toggle("Venus (Vulkan → MoltenVK)", isOn: $config.enableVenus)
+                        Toggle("Neptune (D3D11 → DXMT Metal)", isOn: $config.enableNeptune)
+                    }
                     Picker("Разрешение", selection: Binding(
                         get: { ResolutionPreset.presets.first { $0.width == config.displayWidth && $0.height == config.displayHeight } ?? ResolutionPreset.presets[0] },
                         set: { p in config.displayWidth = p.width; config.displayHeight = p.height }
@@ -110,10 +119,16 @@ struct VMCreatorSheet: View {
             .onAppear {
                 jit.refresh()
                 config = VMConfig.iPhone17ProMaxPreset(ramBudgetMB: jit.recommendedMaxVMRAMMB)
-                if let winISO = images.localImages.first(where: { $0.fileName.lowercased().contains("win11") || $0.fileName.lowercased().contains("windows") }) {
+                if let winISO = images.localImages.first(where: {
+                    let n = $0.fileName.lowercased()
+                    return (n.contains("win11") || n.contains("windows") || n.contains("tiny11")) && !n.contains("unattend") && !n.contains("gpu_drivers")
+                }) {
                     config.installISOFileName = winISO.fileName
                 }
-                if let drvISO = images.localImages.first(where: { $0.fileName.lowercased().contains("virtio") || $0.fileName.lowercased().contains("guest-tools") }) {
+                if let drvISO = images.localImages.first(where: {
+                    let n = $0.fileName.lowercased()
+                    return n.contains("ios_gpu_drivers") || n.contains("virtio") || n.contains("guest-tools")
+                }) {
                     config.driversISOFileName = drvISO.fileName
                 }
                 if let unISO = images.localImages.first(where: { $0.fileName.lowercased().contains("unattend") }) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministically wire WinARM's Display/Input/Audio bridge into QEMU 10.0.12."""
+"""Deterministically wire WinARM's Display (2D + Metal/ANGLE 3D)/Input/Audio bridge into QEMU 10.0.12."""
 import pathlib
 import shutil
 import sys
@@ -32,6 +32,15 @@ def main() -> None:
         "  'ui-qmp-cmds.c',\n  'util.c',\n  'winarm_bridge.c',\n))",
     )
 
+    # Link egl-helpers.c / egl-context.c / shader.c / console-gl.c directly into system_ss
+    # so winarm_bridge.c can call qemu_egl_init_dpy_cocoa / qemu_egl_* inside libqemu-aarch64-softmmu.dylib
+    # without needing a separate ui-opengl.so loadable module on iOS.
+    replace_once(
+        qemu_dir / "ui/meson.build",
+        "  ui_modules += {'opengl' : opengl_ss}",
+        "  system_ss.add_all(opengl_ss)",
+    )
+
     replace_once(
         qemu_dir / "audio/meson.build",
         "  'wavaudio.c',\n  'wavcapture.c',\n))",
@@ -58,7 +67,7 @@ def main() -> None:
             syms.write_text(txt.replace("};", "  winarm_*;\n};", 1), encoding="utf-8")
             print(f"[patch] Exported winarm_* in {syms}")
 
-    print("[patch] WinARM bridge successfully integrated into QEMU.")
+    print("[patch] WinARM 2D+3D bridge successfully integrated into QEMU.")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,11 @@ typedef void (*fn_qemu_init)(int argc, char **argv);
 typedef int (*fn_qemu_main_loop)(void);
 typedef void (*fn_qemu_cleanup)(int status);
 typedef void (*fn_winarm_set_callbacks)(const WinARMCallbacks *cb);
+typedef int (*fn_winarm_init_gl_display)(void);
 typedef int (*fn_winarm_attach_console)(int target_fps);
 typedef void (*fn_winarm_detach_console)(void);
+typedef void (*fn_winarm_gl_frame_done)(void);
+typedef void (*fn_winarm_gl_set_paused)(bool paused);
 typedef void (*fn_winarm_set_refresh_hz)(int target_fps);
 typedef void (*fn_winarm_send_key_qcode)(int qcode, bool down);
 typedef void (*fn_winarm_send_mouse_abs)(int x, int y, int width, int height);
@@ -29,8 +32,11 @@ typedef struct QEMUSymbols {
     fn_qemu_main_loop qemu_main_loop;
     fn_qemu_cleanup qemu_cleanup;
     fn_winarm_set_callbacks set_callbacks;
+    fn_winarm_init_gl_display init_gl_display;
     fn_winarm_attach_console attach_console;
     fn_winarm_detach_console detach_console;
+    fn_winarm_gl_frame_done gl_frame_done;
+    fn_winarm_gl_set_paused gl_set_paused;
     fn_winarm_set_refresh_hz set_refresh_hz;
     fn_winarm_send_key_qcode send_key_qcode;
     fn_winarm_send_mouse_abs send_mouse_abs;
@@ -49,12 +55,16 @@ typedef struct QEMUSymbols {
     pthread_t _vmThread;
     BOOL _hasThread;
     int _pendingFPS;
+    BOOL _pendingEnable3D;
     NSArray<NSString *> *_pendingArgs;
 }
 @property (nonatomic, readwrite) BOOL isLoaded;
 @property (nonatomic, readwrite) BOOL isRunning;
+@property (nonatomic, readwrite) BOOL hasDXMTBackend;
+@property (nonatomic, readwrite) BOOL hasMoltenVKICD;
 @property (nonatomic, readwrite, nullable) NSString *lastLoadError;
 - (void)runVMThreadEntry;
+- (void)configure3DEnvironment;
 @end
 
 static void trampoline_display_switch(void *ctx, int width, int height) {
@@ -71,6 +81,39 @@ static void trampoline_display_update(void *ctx, const uint8_t *bgra, int fw, in
     WinARMDisplayUpdateBlock block = host.onDisplayUpdate;
     if (block) {
         block(bgra, fw, fh, stride, x, y, w, h);
+    }
+}
+
+static void trampoline_gl_scanout(void *ctx, int kind, void *nativeHandle,
+                                  uint32_t backingW, uint32_t backingH,
+                                  uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                  bool y0Top) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    if (kind == WINARM_SCANOUT_METAL_TEXTURE) {
+        WinARMGLMetalScanoutBlock block = host.onGLMetalScanout;
+        if (block) {
+            id<MTLTexture> tex = nativeHandle ? (__bridge id<MTLTexture>)nativeHandle : nil;
+            block(tex, backingW, backingH, x, y, w, h, y0Top);
+        }
+    } else if (kind == WINARM_SCANOUT_IOSURFACE) {
+        WinARMGLIOSurfaceScanoutBlock block = host.onGLIOSurfaceScanout;
+        if (block) {
+            IOSurfaceRef surf = (IOSurfaceRef)nativeHandle;
+            block(surf, backingW, backingH, x, y, w, h, y0Top);
+        }
+    } else {
+        WinARMGLMetalScanoutBlock block = host.onGLMetalScanout;
+        if (block) {
+            block(nil, 0, 0, 0, 0, 0, 0, true);
+        }
+    }
+}
+
+static void trampoline_gl_update(void *ctx, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
+    WinARMGLUpdateBlock block = host.onGLUpdate;
+    if (block) {
+        block(x, y, w, h);
     }
 }
 
@@ -131,10 +174,43 @@ static void *qemu_pthread_trampoline(void *arg) {
 
 @implementation WinARMQEMUBridgeHost
 
+- (void)configure3DEnvironment {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *fwDir = NSBundle.mainBundle.privateFrameworksPath;
+    NSString *resDir = NSBundle.mainBundle.resourcePath;
+
+    // 1. Force ANGLE to use the native Apple Metal backend
+    setenv("ANGLE_DEFAULT_PLATFORM", "metal", 1);
+
+    // 2. MoltenVK ICD for Vulkan-Loader -> virglrenderer Venus
+    NSString *icdPath = [resDir stringByAppendingPathComponent:@"vulkan/icd.d/MoltenVK_icd.json"];
+    if ([fm fileExistsAtPath:icdPath]) {
+        setenv("VK_DRIVER_FILES", icdPath.fileSystemRepresentation, 1);
+        setenv("VK_ICD_FILENAMES", icdPath.fileSystemRepresentation, 1);
+        self.hasMoltenVKICD = YES;
+    } else {
+        self.hasMoltenVKICD = NO;
+    }
+
+    // 3. DXMT native D3D11/DXGI-on-Metal backend for virglrenderer Neptune
+    NSString *dxmtPath = [fwDir stringByAppendingPathComponent:@"libdxmt-native.dylib"];
+    if ([fm fileExistsAtPath:dxmtPath]) {
+        setenv("NPT_D3D11_LIBRARY_PATH", dxmtPath.fileSystemRepresentation, 1);
+        setenv("NPT_DXGI_LIBRARY_PATH", dxmtPath.fileSystemRepresentation, 1);
+        setenv("NPT_D3D12_LIBRARY_PATH", dxmtPath.fileSystemRepresentation, 1);
+        setenv("NPT_BACKEND", "dxmt", 1);
+        self.hasDXMTBackend = YES;
+    } else {
+        self.hasDXMTBackend = NO;
+    }
+}
+
 - (BOOL)loadQEMULibraryIfNeeded {
     if (self.isLoaded) {
         return YES;
     }
+
+    [self configure3DEnvironment];
 
     NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath
                         stringByAppendingPathComponent:@"libqemu-aarch64-softmmu.dylib"];
@@ -163,8 +239,11 @@ static void *qemu_pthread_trampoline(void *arg) {
     RESOLVE(qemu_main_loop, "qemu_main_loop")
     RESOLVE(qemu_cleanup, "qemu_cleanup")
     RESOLVE(set_callbacks, "winarm_set_callbacks")
+    RESOLVE(init_gl_display, "winarm_init_gl_display")
     RESOLVE(attach_console, "winarm_attach_console")
     RESOLVE(detach_console, "winarm_detach_console")
+    RESOLVE(gl_frame_done, "winarm_gl_frame_done")
+    RESOLVE(gl_set_paused, "winarm_gl_set_paused")
     RESOLVE(set_refresh_hz, "winarm_set_refresh_hz")
     RESOLVE(send_key_qcode, "winarm_send_key_qcode")
     RESOLVE(send_mouse_abs, "winarm_send_mouse_abs")
@@ -179,8 +258,8 @@ static void *qemu_pthread_trampoline(void *arg) {
 #undef RESOLVE
 
     int ver = _sym.bridge_version();
-    if (ver != 1) {
-        self.lastLoadError = [NSString stringWithFormat:@"Unsupported WinARM bridge ABI version %d", ver];
+    if (ver != 2) {
+        self.lastLoadError = [NSString stringWithFormat:@"Unsupported WinARM bridge ABI version %d (expected 2)", ver];
         return NO;
     }
 
@@ -191,6 +270,7 @@ static void *qemu_pthread_trampoline(void *arg) {
 
 - (BOOL)startWithArguments:(NSArray<NSString *> *)arguments
                  targetFPS:(int)targetFPS
+                  enable3D:(BOOL)enable3D
                      error:(NSError **)error {
     if (self.isRunning) {
         if (error) {
@@ -210,6 +290,7 @@ static void *qemu_pthread_trampoline(void *arg) {
 
     _pendingArgs = [arguments copy];
     _pendingFPS = targetFPS > 0 ? targetFPS : 60;
+    _pendingEnable3D = enable3D;
     self.isRunning = YES;
 
     pthread_attr_t attr;
@@ -247,6 +328,8 @@ static void *qemu_pthread_trampoline(void *arg) {
     cb.ctx = (__bridge void *)self;
     cb.on_display_switch = trampoline_display_switch;
     cb.on_display_update = trampoline_display_update;
+    cb.on_gl_scanout = trampoline_gl_scanout;
+    cb.on_gl_update = trampoline_gl_update;
     cb.on_cursor_define = trampoline_cursor_define;
     cb.on_cursor_move = trampoline_cursor_move;
     cb.on_audio_pcm = trampoline_audio_pcm;
@@ -254,8 +337,16 @@ static void *qemu_pthread_trampoline(void *arg) {
     cb.on_state_log = trampoline_state_log;
     _sym.set_callbacks(&cb);
 
+    if (_pendingEnable3D) {
+        int glrc = _sym.init_gl_display();
+        if (self.onLog) {
+            self.onLog([NSString stringWithFormat:@"3D init_gl_display rc=%d (MoltenVK=%d, DXMT=%d)",
+                        glrc, self.hasMoltenVKICD ? 1 : 0, self.hasDXMTBackend ? 1 : 0]);
+        }
+    }
+
     if (self.onLog) {
-        self.onLog([NSString stringWithFormat:@"Launching QEMU (%d args)...", argc]);
+        self.onLog([NSString stringWithFormat:@"Launching QEMU (%d args, 3D=%d)...", argc, _pendingEnable3D ? 1 : 0]);
     }
 
     _sym.qemu_init(argc, argv);
@@ -275,6 +366,18 @@ static void *qemu_pthread_trampoline(void *arg) {
     self.isRunning = NO;
     if (self.onExit) {
         self.onExit(status);
+    }
+}
+
+- (void)notifyGLFrameDone {
+    if (self.isRunning && _sym.gl_frame_done) {
+        _sym.gl_frame_done();
+    }
+}
+
+- (void)setGLPaused:(BOOL)paused {
+    if (self.isRunning && _sym.gl_set_paused) {
+        _sym.gl_set_paused(paused ? true : false);
     }
 }
 

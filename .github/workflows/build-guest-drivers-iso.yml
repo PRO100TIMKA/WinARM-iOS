@@ -1,0 +1,166 @@
+name: Build Guest 3D Drivers ISO (Windows 11 ARM64X)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+    paths:
+      - "guest-drivers/**"
+      - "scripts/pack_iso.py"
+      - ".github/workflows/build-guest-drivers-iso.yml"
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Guest driver architectures (arm64x,x86 includes WOW64 D3D; arm64x is faster)"
+        required: false
+        default: "arm64x,x86"
+        type: choice
+        options:
+          - "arm64x,x86"
+          - "arm64x"
+          - "arm64"
+      os_target:
+        description: "WDK project target OS"
+        required: false
+        default: "Win10"
+        type: choice
+        options: [Win10, Win11]
+      kmd_ref:
+        description: "utmapp/viogpu-wddm ref (empty = default branch neptune)"
+        required: false
+        default: ""
+      umd_ref:
+        description: "utmapp/mesa ref (empty = default branch neptune)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-guest-iso:
+    name: Build viogpu3d ARM64X + ISO
+    # windows-2022 ships Visual Studio 2022 + WDK (ARM64 + ARM64EC + x86)
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout WinARM-iOS
+        uses: actions/checkout@v4
+        with:
+          path: winarm
+
+      - name: Checkout utmapp/build-viogpu3d
+        uses: actions/checkout@v4
+        with:
+          repository: utmapp/build-viogpu3d
+          path: build-viogpu3d
+
+      - name: Checkout utmapp/viogpu-wddm (WDDM 3D KMD + viogpudo)
+        uses: actions/checkout@v4
+        with:
+          repository: utmapp/viogpu-wddm
+          ref: ${{ github.event.inputs.kmd_ref }}
+          path: viogpu-wddm
+
+      - name: Checkout utmapp/mesa (Neptune D3D + Venus Vulkan ICD)
+        uses: actions/checkout@v4
+        with:
+          repository: utmapp/mesa
+          ref: ${{ github.event.inputs.umd_ref }}
+          path: mesa
+
+      - name: Build viogpu3d (ARM64X + optional WOW64 x86) and viogpudo (ARM64)
+        shell: powershell
+        working-directory: build-viogpu3d
+        env:
+          SkipPackageVerification: 'true'
+          ApiValidator_Enable: 'false'
+        run: |
+          $arch = "${{ github.event.inputs.arch || 'arm64x,x86' }}"
+          $osTarget = "${{ github.event.inputs.os_target || 'Win10' }}"
+          Write-Host "Building viogpu3d + viogpudo for Arch=$arch OS=$osTarget"
+          .\build.ps1 `
+            -Target all,viogpudo `
+            -KmdSource ..\viogpu-wddm `
+            -UmdSource ..\mesa `
+            -Arch $arch `
+            -Os $osTarget `
+            -Sign test
+
+      - name: Stage driver packages, test cert & installer scripts
+        shell: powershell
+        run: |
+          $osTarget = "${{ github.event.inputs.os_target || 'Win10' }}"
+          $stage = Join-Path $PWD 'iso_stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $outOs = Join-Path $PWD "build-viogpu3d\out\$osTarget"
+          Get-ChildItem -Path $outOs -Directory | ForEach-Object {
+            Write-Host "Staging driver dir: $($_.Name)"
+            Copy-Item -Recurse -Force $_.FullName (Join-Path $stage $_.Name)
+          }
+
+          # Normalize folder names so install_3d_driver.ps1 always finds them cleanly
+          $gpu3d = Get-ChildItem -Path $stage -Directory | Where-Object { $_.Name -like 'viogpu3d-arm64*' } | Select-Object -First 1
+          if ($gpu3d -and $gpu3d.Name -ne 'viogpu3d-arm64x') {
+            Rename-Item -LiteralPath $gpu3d.FullName -NewName 'viogpu3d-arm64x'
+          }
+          $gpudo = Get-ChildItem -Path $stage -Directory | Where-Object { $_.Name -like 'viogpudo-arm64*' } | Select-Object -First 1
+          if ($gpudo -and $gpudo.Name -ne 'viogpudo-arm64') {
+            Rename-Item -LiteralPath $gpudo.FullName -NewName 'viogpudo-arm64'
+          }
+
+          # Include public test certificate (.cer only, NEVER .pfx private key)
+          $cer = Get-ChildItem -Path "$PWD\viogpu-wddm" -Filter '*.cer' -Recurse | Select-Object -First 1
+          if ($cer) {
+            Copy-Item -Force $cer.FullName (Join-Path $stage 'VirtIOTestCert.cer')
+          }
+
+          # Copy installer, diagnostics & Russian instructions
+          Copy-Item -Force "$PWD\winarm\guest-drivers\*" $stage
+
+          Write-Host "=== ISO Staging Contents ==="
+          Get-ChildItem -Recurse $stage | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Pack ios_gpu_drivers_arm64.iso
+        shell: powershell
+        run: |
+          $stage = Join-Path $PWD 'iso_stage'
+          $iso = Join-Path $PWD 'ios_gpu_drivers_arm64.iso'
+
+          $oscdimg = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits" -Filter 'oscdimg.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*amd64*' } | Select-Object -First 1
+
+          if ($oscdimg) {
+            Write-Host "Using oscdimg: $($oscdimg.FullName)"
+            & $oscdimg.FullName -lWINARM_GPU3D -j2 -n -d -o $stage $iso
+            if ($LASTEXITCODE -ne 0) { throw "oscdimg failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "oscdimg not found; installing pycdlib to build ISO-9660 + Joliet image..."
+            python -m pip install --quiet pycdlib
+            python "$PWD\winarm\scripts\pack_iso.py" "$stage" "$iso"
+            if ($LASTEXITCODE -ne 0) { throw "pack_iso.py failed with exit code $LASTEXITCODE" }
+          }
+
+          if (-not (Test-Path $iso)) { throw "ISO was not produced!" }
+          $item = Get-Item $iso
+          $hash = Get-FileHash -Algorithm SHA256 $iso
+          Write-Host "ISO size: $($item.Length) bytes"
+          Write-Host "SHA-256:  $($hash.Hash)"
+
+      - name: Upload ios_gpu_drivers_arm64.iso artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios_gpu_drivers_arm64
+          path: ios_gpu_drivers_arm64.iso
+          if-no-files-found: error
+
+      - name: Attach ios_gpu_drivers_arm64.iso to GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          files: ios_gpu_drivers_arm64.iso
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          draft: false
