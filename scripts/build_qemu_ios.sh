@@ -195,18 +195,25 @@ if [[ ! -f "$PREFIX/lib/libffi.a" ]]; then
   (cd "$DIR" && ./configure --prefix="$PREFIX" --host="$CHOST" --enable-static --disable-shared --disable-docs && make -j"$NCPU" && make install)
 fi
 
-# 2. libiconv (static)
-if [[ ! -f "$PREFIX/lib/libiconv.a" ]]; then
+# 2. libiconv (shared so libintl links cleanly against it on iOS)
+if [[ ! -f "$PREFIX/lib/libiconv.dylib" ]]; then
   DIR="$(download_extract "$ICONV_SRC" "" 3>&1 >/dev/stderr)"
-  (cd "$DIR" && ./configure --prefix="$PREFIX" --host="$CHOST" --enable-static --disable-shared && make -j"$NCPU" && make install)
+  (cd "$DIR" && ./configure --prefix="$PREFIX" --host="$CHOST" --enable-shared --disable-static && make -j"$NCPU" && make install)
 fi
 
-# 3. gettext (libintl static)
-if [[ ! -f "$PREFIX/lib/libintl.a" ]]; then
-  DIR="$(download_extract "$GETTEXT_SRC" "gettext-0.22.5.patch" 3>&1 >/dev/stderr)"
-  (cd "$DIR" && gl_cv_onwards_func_strchrnul=future ./configure --prefix="$PREFIX" --host="$CHOST" \
-    --disable-java --disable-csharp --disable-libasprintf --disable-openmp \
-    --enable-static --disable-shared && make -j"$NCPU" && make install)
+# 3. gettext-runtime / libintl ONLY (skips 8-min gettext-tools; shared links CoreFoundation + iconv)
+if [[ ! -f "$PREFIX/lib/libintl.dylib" ]]; then
+  DIR="$(download_extract "$GETTEXT_SRC" "" 3>&1 >/dev/stderr)"
+  (cd "$DIR/gettext-runtime" && \
+    gl_cv_onwards_func_strchrnul=future \
+    LDFLAGS="$COMMON_LDFLAGS -Wl,-framework,CoreFoundation" \
+    ./configure --prefix="$PREFIX" --host="$CHOST" \
+      --with-libiconv-prefix="$PREFIX" \
+      --with-included-gettext \
+      --disable-java --disable-csharp --disable-libasprintf --disable-openmp \
+      --enable-shared --disable-static && \
+    make -j"$NCPU" && \
+    make install)
 fi
 
 # 4. glib 2.83 (shared for QEMU module/GLib init)
@@ -267,6 +274,12 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" ]]; then
   rm -rf "$QEMU_DIR"
   echo "[unpack] qemu-10.0.12-utm"
   tar -xf "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" -C "$WORK_DIR"
+  # Handle tarballs that unpack as qemu-10.0.12 instead of qemu-10.0.12-utm
+  if [[ ! -d "$QEMU_DIR" ]]; then
+    ALT_DIR="$(find "$WORK_DIR" -maxdepth 1 -type d -name 'qemu-*' | head -n 1)"
+    test -n "$ALT_DIR"
+    QEMU_DIR="$ALT_DIR"
+  fi
   fetch_patch "qemu-10.0.12-utm.patch"
   echo "[patch] qemu-10.0.12-utm.patch"
   patch -d "$QEMU_DIR" -p1 < "$WORK_DIR/patches/qemu-10.0.12-utm.patch"
@@ -311,9 +324,19 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" ]]; then
       --objcc="$CC_BIN $TARGET_TRIPLE"
 
     # Build only the target shared library (fast & minimal)
-    ninja -j"$NCPU" libqemu-aarch64-softmmu.dylib
-    cp -f libqemu-aarch64-softmmu.dylib "$PREFIX/lib/"
+    ninja -j"$NCPU" libqemu-aarch64-softmmu.dylib || ninja -j"$NCPU" qemu-aarch64-softmmu
+    QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
+    test -n "$QEMU_DYLIB"
+    cp -f "$QEMU_DYLIB" "$PREFIX/lib/libqemu-aarch64-softmmu.dylib"
   )
+fi
+
+# Also handle alternate QEMU directory name when restoring prefix from cache
+if [[ ! -d "$QEMU_DIR/pc-bios" ]]; then
+  ALT_DIR="$(find "$WORK_DIR" -maxdepth 1 -type d -name 'qemu-*' | head -n 1 || true)"
+  if [[ -n "$ALT_DIR" ]]; then
+    QEMU_DIR="$ALT_DIR"
+  fi
 fi
 
 # Copy EDK2 ARM64 UEFI firmware (decompressed from pc-bios)
