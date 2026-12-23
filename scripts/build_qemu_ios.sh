@@ -548,7 +548,7 @@ fi
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms2"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms3"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
@@ -606,6 +606,19 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     ninja -j"$NCPU" libqemu-aarch64-softmmu.dylib || ninja -j"$NCPU" qemu-aarch64-softmmu
     QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
     test -n "$QEMU_DYLIB"
+    echo "[diag] Found built QEMU dylib: $QEMU_DYLIB"
+    echo "[diag] winarm symbols in ui_winarm_bridge.c.o:"
+    nm -gU libcommon.a.p/ui_winarm_bridge.c.o 2>&1 || true
+    echo "[diag] winarm symbols in audio_winarmaudio.c.o:"
+    nm -gU libcommon.a.p/audio_winarmaudio.c.o 2>&1 || true
+    echo "[diag] grep winarm in build.ninja:"
+    grep -n "winarm" build.ninja | head -n 30 || true
+    echo "[diag] build.ninja link line for libqemu-aarch64-softmmu.dylib:"
+    grep -n -A 4 "^build libqemu-aarch64-softmmu.dylib:" build.ninja || true
+    echo "[diag] winarm symbols in RAW $QEMU_DYLIB (before strip):"
+    nm -gU "$QEMU_DYLIB" | grep -E 'winarm|qemu_init|qemu_main_loop' || true
+    echo "[diag] ALL (incl local/hidden) winarm symbols in RAW $QEMU_DYLIB:"
+    nm "$QEMU_DYLIB" | grep -i winarm | head -n 30 || true
     cp -f "$QEMU_DYLIB" "$PREFIX/lib/libqemu-aarch64-softmmu.dylib"
   )
   rm -f "$PREFIX/lib/.winarm_qemu_3d_"*
@@ -711,10 +724,13 @@ if [[ -f "$OUT_ROOT/Frameworks/MoltenVK.framework/MoltenVK" ]]; then
   install_name_tool -id "@rpath/MoltenVK.framework/MoltenVK" "$OUT_ROOT/Frameworks/MoltenVK.framework/MoltenVK" || true
 fi
 
-# Strip local symbols (keeps exported symbols intact) to reduce IPA footprint
+# Strip local symbols (keeps exported symbols intact) on auxiliary libs;
+# verify libqemu-aarch64-softmmu.dylib keeps _winarm_set_callbacks!
 for f in "$OUT_ROOT/lib/"*.dylib; do
   [[ -f "$f" ]] && "$STRIP_BIN" -x "$f" || true
 done
+echo "[diag] winarm symbols in FINAL stripped libqemu-aarch64-softmmu.dylib:"
+nm -gU "$OUT_ROOT/lib/libqemu-aarch64-softmmu.dylib" | grep -E 'winarm|qemu_init' || true
 
 echo "[done] Staged 3D sysroot contents & linkage:"
 ls -lh "$OUT_ROOT/lib/" "$OUT_ROOT/Frameworks/" "$OUT_ROOT/vulkan/icd.d/" "$OUT_ROOT/firmware/"

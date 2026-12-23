@@ -9,6 +9,12 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define WINARM_API __attribute__((visibility("default"), used))
+#else
+#define WINARM_API
+#endif
+
 typedef enum WinARMMouseButton {
     WINARM_BTN_LEFT = 0,
     WINARM_BTN_MIDDLE = 1,

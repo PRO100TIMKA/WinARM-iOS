@@ -65,7 +65,7 @@ def main() -> None:
     replace_once(
         qemu_dir / "meson.build",
         "    build_lib_args = {\n      'target_type': 'shared_library',\n      'install': true,\n      'dependencies': arch_deps,\n      'link_depends': [block_syms, qemu_syms],\n      'link_args': link_args,\n      'gnu_symbol_visibility': 'default'\n    }",
-        "    winarm_export_args = host_os == 'darwin' ? [\n"
+        "    winarm_export_args = [\n"
         "      '-Wl,-framework,IOSurface',\n"
         "      '-Wl,-framework,CoreFoundation',\n"
         "      '-Wl,-u,_winarm_set_callbacks',\n"
@@ -87,7 +87,7 @@ def main() -> None:
         "      '-Wl,-u,_winarm_send_hmp_async',\n"
         "      '-Wl,-u,_winarm_audio_dispatch',\n"
         "      '-Wl,-u,_winarm_audio_force_link',\n"
-        "    ] : []\n"
+        "    ]\n"
         "    build_lib_args = {\n"
         "      'target_type': 'shared_library',\n"
         "      'install': true,\n"
@@ -97,6 +97,10 @@ def main() -> None:
         "      'gnu_symbol_visibility': 'default'\n"
         "    }",
     )
+
+    # Also ensure ui/winarm_bridge.c and audio/winarmaudio.c are passed as direct link inputs
+    # in build_target('qemu-' + target, ...) by compiling them via meson's -Wl,-force_load? No:
+    # verify winarm_export_args appears directly in build.ninja link_args.
 
     # Ensure shared library exports all winarm_* symbols even when link maps apply.
     syms = qemu_dir / "qemu-system.syms"
