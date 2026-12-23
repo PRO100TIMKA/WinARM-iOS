@@ -9,7 +9,6 @@ struct HomeView: View {
     @State private var showCreator = false
     @State private var showJITGuide = false
     @State private var showLastLog = false
-    @State private var lastLogText = ""
     @State private var editingVM: VMConfig? = nil
     @State private var runningVM: VMConfig? = nil
 
@@ -21,7 +20,6 @@ struct HomeView: View {
                     quickActions
                     vmListSection
                     Button {
-                        loadLastLog()
                         showLastLog = true
                     } label: {
                         Label("Последний лог запуска (last_boot.log)", systemImage: "doc.text.magnifyingglass")
@@ -55,28 +53,7 @@ struct HomeView: View {
                 JITGuideSheet()
             }
             .sheet(isPresented: $showLastLog) {
-                NavigationView {
-                    ScrollView {
-                        Text(lastLogText.isEmpty ? "Лог пуст" : lastLogText)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(.green)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                    }
-                    .background(Color.black.ignoresSafeArea())
-                    .navigationTitle("last_boot.log")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button("Копировать") {
-                                UIPasteboard.general.string = lastLogText
-                            }
-                        }
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            Button("Готово") { showLastLog = false }
-                        }
-                    }
-                }
+                LastBootLogSheet()
             }
             .sheet(item: $editingVM) { vm in
                 VMSettingsView(vm: vm)
@@ -252,9 +229,50 @@ struct HomeView: View {
         case .unavailable: return WinARMTheme.warn
         }
     }
+}
 
-    private func loadLastLog() {
+private struct LastBootLogSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var byteCount = 0
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                Text(text.isEmpty ? "Лог пуст" : text)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.green)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("last_boot.log (\(byteCount) B)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    HStack(spacing: 12) {
+                        Button("Копировать") {
+                            UIPasteboard.general.string = text
+                        }
+                        Button("Обновить") { reload() }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .onAppear { reload() }
+        }
+    }
+
+    private func reload() {
         let u = VMStore.documentsURL.appendingPathComponent("last_boot.log")
-        lastLogText = (try? String(contentsOf: u, encoding: .utf8)) ?? "Файл last_boot.log ещё не создан."
+        if let data = try? Data(contentsOf: u) {
+            byteCount = data.count
+            text = String(decoding: data, as: UTF8.self)
+        } else {
+            byteCount = 0
+            text = "Файл last_boot.log ещё не создан."
+        }
     }
 }

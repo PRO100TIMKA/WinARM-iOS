@@ -160,6 +160,11 @@ final class QEMUEngine: ObservableObject {
 
         var args: [String] = [
             "qemu-system-aarch64",
+        ]
+        if let fwDir = Bundle.main.resourceURL?.appendingPathComponent("Firmware") {
+            args += ["-L", fwDir.path]
+        }
+        args += [
             "-name", vm.name,
             "-display", "none",
             "-no-user-config",

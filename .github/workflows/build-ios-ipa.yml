@@ -279,7 +279,15 @@ jobs:
           fi && \
           gzip -9 -c "Sysroot/firmware/edk2-aarch64-code.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-aarch64-code.fd.gz" && \
           gzip -9 -c "Sysroot/firmware/edk2-arm-vars.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-arm-vars.fd.gz" && \
-          ( [ -f "Sysroot/firmware/efi-virtio.rom" ] && cp -f "Sysroot/firmware/efi-virtio.rom" "Payload/${APP_NAME}.app/Firmware/" || true ) && \
+          RAW_BIOS="https://raw.githubusercontent.com/utmapp/qemu/v10.0.12-utm/pc-bios" && \
+          for rom in vgabios-ramfb.bin vgabios-virtio.bin vgabios-stdvga.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom efi-rtl8139.rom pxe-virtio.rom pxe-e1000.rom; do
+            echo "Bundling pc-bios/$rom..."
+            curl -fSL --retry 4 --retry-delay 2 -o "Payload/${APP_NAME}.app/Firmware/$rom" "$RAW_BIOS/$rom"
+          done && \
+          test -s "Payload/${APP_NAME}.app/Firmware/vgabios-ramfb.bin" && \
+          test -s "Payload/${APP_NAME}.app/Firmware/efi-e1000e.rom" && \
+          test -s "Payload/${APP_NAME}.app/Firmware/efi-virtio.rom" && \
+          ls -lh "Payload/${APP_NAME}.app/Firmware/" && \
           if [ "$ENABLE_TCI" = "1" ]; then
             /usr/libexec/PlistBuddy -c "Set :WinARMTCIEnabled true" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Add :WinARMTCIEnabled bool true" "Payload/${APP_NAME}.app/Info.plist"
