@@ -8,6 +8,8 @@ struct HomeView: View {
 
     @State private var showCreator = false
     @State private var showJITGuide = false
+    @State private var showLastLog = false
+    @State private var lastLogText = ""
     @State private var editingVM: VMConfig? = nil
     @State private var runningVM: VMConfig? = nil
 
@@ -18,6 +20,18 @@ struct HomeView: View {
                     jitBanner
                     quickActions
                     vmListSection
+                    Button {
+                        loadLastLog()
+                        showLastLog = true
+                    } label: {
+                        Label("Последний лог запуска (last_boot.log)", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.08))
+                            .foregroundColor(WinARMTheme.textSecondary)
+                            .cornerRadius(10)
+                    }
                 }
                 .padding(16)
             }
@@ -39,6 +53,30 @@ struct HomeView: View {
             }
             .sheet(isPresented: $showJITGuide) {
                 JITGuideSheet()
+            }
+            .sheet(isPresented: $showLastLog) {
+                NavigationView {
+                    ScrollView {
+                        Text(lastLogText.isEmpty ? "Лог пуст" : lastLogText)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.green)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .background(Color.black.ignoresSafeArea())
+                    .navigationTitle("last_boot.log")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button("Копировать") {
+                                UIPasteboard.general.string = lastLogText
+                            }
+                        }
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button("Готово") { showLastLog = false }
+                        }
+                    }
+                }
             }
             .sheet(item: $editingVM) { vm in
                 VMSettingsView(vm: vm)
@@ -213,5 +251,10 @@ struct HomeView: View {
         case .txmReady: return WinARMTheme.accent
         case .unavailable: return WinARMTheme.warn
         }
+    }
+
+    private func loadLastLog() {
+        let u = VMStore.documentsURL.appendingPathComponent("last_boot.log")
+        lastLogText = (try? String(contentsOf: u, encoding: .utf8)) ?? "Файл last_boot.log ещё не создан."
     }
 }

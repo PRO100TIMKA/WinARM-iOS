@@ -1,12 +1,102 @@
 #import "QEMUBridgeHost.h"
 #include "winarm_bridge.h"
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static int gBootLogFd = -1;
+
+static void boot_log_raw(const char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
+    (void)write(fd, s, len);
+    if (fd >= 0) {
+        fsync(fd);
+    }
+}
+
+static void boot_log_hex(const char *prefix, uintptr_t val) {
+    char buf[96];
+    size_t p = 0;
+    while (prefix[p] && p < 48) { buf[p] = prefix[p]; p++; }
+    buf[p++] = '0'; buf[p++] = 'x';
+    const char *hex = "0123456789abcdef";
+    for (int i = (int)(sizeof(uintptr_t) * 2) - 1; i >= 0; i--) {
+        buf[p++] = hex[(val >> (i * 4)) & 0xF];
+    }
+    buf[p++] = '\n';
+    int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
+    (void)write(fd, buf, p);
+}
+
+static void winarm_signal_handler(int sig, siginfo_t *info, void *uap) {
+    (void)uap;
+    int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "\n!!! FATAL SIGNAL %d (code=%d) !!!\n", sig, info ? info->si_code : -1);
+    if (n > 0) (void)write(fd, msg, (size_t)n);
+    if (info) {
+        boot_log_hex("  fault_addr=", (uintptr_t)info->si_addr);
+    }
+    void *bt[40];
+    int count = backtrace(bt, 40);
+    if (count > 0) {
+        const char *hdr = "  backtrace:\n";
+        (void)write(fd, hdr, strlen(hdr));
+        backtrace_symbols_fd(bt, count, fd);
+    }
+    fsync(fd);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void winarm_atexit_logger(void) {
+    boot_log_raw("\n[atexit] Process exiting via exit()!\n");
+    void *bt[32];
+    int count = backtrace(bt, 32);
+    if (count > 0 && gBootLogFd >= 0) {
+        backtrace_symbols_fd(bt, count, gBootLogFd);
+        fsync(gBootLogFd);
+    }
+}
+
+static void winarm_objc_exception_logger(NSException *ex) {
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "\n!!! OBJC EXCEPTION: %s : %s !!!\n%s\n",
+                     ex.name.UTF8String ?: "?",
+                     ex.reason.UTF8String ?: "?",
+                     ex.callStackSymbols.description.UTF8String ?: "?");
+    if (n > 0) {
+        int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
+        (void)write(fd, buf, (size_t)n);
+        fsync(fd);
+    }
+}
+
+static void install_crash_diagnostics(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    signal(SIGPIPE, SIG_IGN);
+    atexit(winarm_atexit_logger);
+    NSSetUncaughtExceptionHandler(winarm_objc_exception_logger);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = winarm_signal_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
 
 typedef void (*fn_qemu_init)(int argc, char **argv);
 typedef int (*fn_qemu_main_loop)(void);
@@ -158,6 +248,11 @@ static void trampoline_hmp_response(void *ctx, uint64_t requestId, const char *t
 }
 
 static void trampoline_state_log(void *ctx, const char *message) {
+    if (message && gBootLogFd >= 0) {
+        fprintf(stderr, "[qemu-bridge] %s\n", message);
+        fflush(stderr);
+        fsync(gBootLogFd);
+    }
     WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
     WinARMLogBlock block = host.onLog;
     if (block && message) {
@@ -332,24 +427,27 @@ static void *qemu_pthread_trampoline(void *arg) {
 }
 
 - (void)runVMThreadEntry {
-    // Capture QEMU stderr/errors into Documents/last_boot.log for immediate diagnostics.
+    // Capture QEMU stdout/stderr/signals/atexit/backtrace into Documents/last_boot.log.
     NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (docsDir) {
         NSString *logPath = [docsDir stringByAppendingPathComponent:@"last_boot.log"];
         int logFd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (logFd >= 0) {
+            gBootLogFd = logFd;
             dup2(logFd, STDERR_FILENO);
-            close(logFd);
+            dup2(logFd, STDOUT_FILENO);
             setvbuf(stderr, NULL, _IONBF, 0);
+            setvbuf(stdout, NULL, _IONBF, 0);
             BOOL tci = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"WinARMTCIEnabled"] boolValue];
-            fprintf(stderr, "=== WinARM Boot Log (TCI_NO_JIT=%d, 3D=%d, argc=%lu) ===\n",
+            fprintf(stderr, "=== WinARM Boot Log v2 (TCI_NO_JIT=%d, 3D=%d, argc=%lu) ===\n",
                     tci ? 1 : 0, _pendingEnable3D ? 1 : 0, (unsigned long)_pendingArgs.count);
             for (NSString *a in _pendingArgs) {
                 fprintf(stderr, "  arg: %s\n", a.UTF8String);
             }
-            fflush(stderr);
+            fsync(logFd);
         }
     }
+    install_crash_diagnostics();
 
     int argc = (int)_pendingArgs.count;
     char **argv = calloc((size_t)argc + 1, sizeof(char *));
@@ -381,14 +479,25 @@ static void *qemu_pthread_trampoline(void *arg) {
 
     if (self.onLog) {
         NSString *msg = [NSString stringWithFormat:@"Launching QEMU (%d args, 3D=%d)...", argc, _pendingEnable3D ? 1 : 0];
-        fprintf(stderr, "[bridge] %s\n", msg.UTF8String);
+        fprintf(stderr, "[step 1] %s\n", msg.UTF8String);
+        if (gBootLogFd >= 0) fsync(gBootLogFd);
         self.onLog(msg);
     }
 
+    fprintf(stderr, "[step 2] calling qemu_init()\n");
+    if (gBootLogFd >= 0) fsync(gBootLogFd);
     _sym.qemu_init(argc, argv);
-    _sym.attach_console(_pendingFPS);
 
+    fprintf(stderr, "[step 3] qemu_init() returned! calling attach_console(%d)\n", _pendingFPS);
+    if (gBootLogFd >= 0) fsync(gBootLogFd);
+    int arc = _sym.attach_console(_pendingFPS);
+
+    fprintf(stderr, "[step 4] attach_console() returned %d! entering qemu_main_loop()\n", arc);
+    if (gBootLogFd >= 0) fsync(gBootLogFd);
     int status = _sym.qemu_main_loop();
+
+    fprintf(stderr, "[step 5] qemu_main_loop() returned %d\n", status);
+    if (gBootLogFd >= 0) fsync(gBootLogFd);
 
     _sym.detach_console();
     _sym.set_callbacks(NULL);
