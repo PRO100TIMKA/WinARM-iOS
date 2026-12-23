@@ -27,7 +27,7 @@
 
 #if defined(__APPLE__) && defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
 #include <CoreFoundation/CoreFoundation.h>
-#include <IOSurface/IOSurface.h>
+#include <IOSurface/IOSurfaceRef.h>
 #ifndef EGL_IOSURFACE_ANGLE
 #define EGL_IOSURFACE_ANGLE 0x3454
 #endif
