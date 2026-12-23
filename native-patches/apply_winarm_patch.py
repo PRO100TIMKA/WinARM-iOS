@@ -66,6 +66,8 @@ def main() -> None:
         qemu_dir / "meson.build",
         "    build_lib_args = {\n      'target_type': 'shared_library',\n      'install': true,\n      'dependencies': arch_deps,\n      'link_depends': [block_syms, qemu_syms],\n      'link_args': link_args,\n      'gnu_symbol_visibility': 'default'\n    }",
         "    winarm_export_args = host_os == 'darwin' ? [\n"
+        "      '-Wl,-framework,IOSurface',\n"
+        "      '-Wl,-framework,CoreFoundation',\n"
         "      '-Wl,-u,_winarm_set_callbacks',\n"
         "      '-Wl,-u,_winarm_bridge_version',\n"
         "      '-Wl,-u,_winarm_init_gl_display',\n"
