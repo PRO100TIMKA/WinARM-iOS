@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: true
+      enable_tci:
+        description: "Build QEMU with TCG Interpreter (NO JIT needed, works without StikDebug)"
+        required: false
+        type: boolean
+        default: true
       force_rebuild_qemu:
         description: "Force rebuild QEMU iOS sysroot (ignore cache)"
         required: false
@@ -47,6 +52,7 @@ jobs:
     env:
       ENABLE_3D: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_3d == false) && '0' || '1' }}
       ENABLE_DXMT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_dxmt == false) && '0' || '1' }}
+      ENABLE_TCI: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_tci == false) && '0' || '1' }}
 
     steps:
       - name: Checkout repository
@@ -57,6 +63,7 @@ jobs:
           echo "event_name=${{ github.event_name }}"
           echo "ENABLE_3D=$ENABLE_3D"
           echo "ENABLE_DXMT=$ENABLE_DXMT"
+          echo "ENABLE_TCI=$ENABLE_TCI"
 
       - name: Restore cached final QEMU 3D sysroot
         id: cache-sysroot
@@ -66,7 +73,7 @@ jobs:
           path: |
             ios-app/Sysroot
             build-ios-arm64/prefix
-          key: winarm-sysroot-ios-arm64-v3-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
+          key: winarm-sysroot-ios-arm64-v4-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-tci-${{ env.ENABLE_TCI }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
 
       - name: Restore cached full GPU deps prefix (after DXMT)
         id: cache-gpu-prefix
@@ -159,7 +166,7 @@ jobs:
 
       - name: Verify staged QEMU + 3D sysroot & exported symbols (nm -gU)
         run: |
-          echo "Verifying ENABLE_3D=$ENABLE_3D ENABLE_DXMT=$ENABLE_DXMT"
+          echo "Verifying ENABLE_3D=$ENABLE_3D ENABLE_DXMT=$ENABLE_DXMT ENABLE_TCI=$ENABLE_TCI"
           ls -lh ios-app/Sysroot/lib/ ios-app/Sysroot/firmware/
           test -f ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib
           test -f ios-app/Sysroot/firmware/edk2-aarch64-code.fd
@@ -273,6 +280,13 @@ jobs:
           gzip -9 -c "Sysroot/firmware/edk2-aarch64-code.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-aarch64-code.fd.gz" && \
           gzip -9 -c "Sysroot/firmware/edk2-arm-vars.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-arm-vars.fd.gz" && \
           ( [ -f "Sysroot/firmware/efi-virtio.rom" ] && cp -f "Sysroot/firmware/efi-virtio.rom" "Payload/${APP_NAME}.app/Firmware/" || true ) && \
+          if [ "$ENABLE_TCI" = "1" ]; then
+            /usr/libexec/PlistBuddy -c "Set :WinARMTCIEnabled true" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :WinARMTCIEnabled bool true" "Payload/${APP_NAME}.app/Info.plist"
+          else
+            /usr/libexec/PlistBuddy -c "Set :WinARMTCIEnabled false" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :WinARMTCIEnabled bool false" "Payload/${APP_NAME}.app/Info.plist"
+          fi && \
           plutil -lint "Payload/${APP_NAME}.app/Info.plist" && \
           xattr -cr "Payload/${APP_NAME}.app" && \
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
@@ -332,7 +346,7 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: WinARM iOS Build (${{ github.sha }})
           body: |
-            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, TCG + iOS 26 TXM `brk #0x69`), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), verified `nm -gU` exports for all 22 QEMU/bridge/audio symbols, and EDK2 ARM64 UEFI firmware.
+            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, ${{ env.ENABLE_TCI == '1' && '**NO-JIT TCI interpreter** — runs without StikDebug/JIT!' || 'TCG JIT + iOS 26 TXM `brk #0x69`' }}), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), verified `nm -gU` exports for all 22 QEMU/bridge/audio symbols, `Documents/last_boot.log` diagnostics, ISO conflict protection, and EDK2 ARM64 UEFI firmware.
             Guest 3D drivers: **`ios_gpu_drivers_arm64.iso`** (attached alongside in this release).
             Entitlements: `increased-memory-limit`, `extended-virtual-addressing`, `network.client`.
           files: ios-app/WinARM.ipa

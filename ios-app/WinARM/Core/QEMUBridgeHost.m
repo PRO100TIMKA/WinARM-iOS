@@ -1,9 +1,12 @@
 #import "QEMUBridgeHost.h"
 #include "winarm_bridge.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef void (*fn_qemu_init)(int argc, char **argv);
 typedef int (*fn_qemu_main_loop)(void);
@@ -49,6 +52,8 @@ typedef struct QEMUSymbols {
     fn_winarm_send_hmp_async send_hmp_async;
     fn_winarm_bridge_version bridge_version;
 } QEMUSymbols;
+
+static BOOL gWinARMHasRunQEMUOnce = NO;
 
 @interface WinARMQEMUBridgeHost () {
     QEMUSymbols _sym;
@@ -280,6 +285,14 @@ static void *qemu_pthread_trampoline(void *arg) {
         return NO;
     }
 
+    if (gWinARMHasRunQEMUOnce) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"WinARM" code:3
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Для повторного запуска ВМ закройте и заново откройте приложение WinARM (глобальное состояние QEMU нельзя сбрасывать в одном процессе)."}];
+        }
+        return NO;
+    }
+
     if (![self loadQEMULibraryIfNeeded]) {
         if (error) {
             *error = [NSError errorWithDomain:@"WinARM" code:2
@@ -287,6 +300,8 @@ static void *qemu_pthread_trampoline(void *arg) {
         }
         return NO;
     }
+
+    gWinARMHasRunQEMUOnce = YES;
 
     _pendingArgs = [arguments copy];
     _pendingFPS = targetFPS > 0 ? targetFPS : 60;
@@ -317,6 +332,25 @@ static void *qemu_pthread_trampoline(void *arg) {
 }
 
 - (void)runVMThreadEntry {
+    // Capture QEMU stderr/errors into Documents/last_boot.log for immediate diagnostics.
+    NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docsDir) {
+        NSString *logPath = [docsDir stringByAppendingPathComponent:@"last_boot.log"];
+        int logFd = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logFd >= 0) {
+            dup2(logFd, STDERR_FILENO);
+            close(logFd);
+            setvbuf(stderr, NULL, _IONBF, 0);
+            BOOL tci = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"WinARMTCIEnabled"] boolValue];
+            fprintf(stderr, "=== WinARM Boot Log (TCI_NO_JIT=%d, 3D=%d, argc=%lu) ===\n",
+                    tci ? 1 : 0, _pendingEnable3D ? 1 : 0, (unsigned long)_pendingArgs.count);
+            for (NSString *a in _pendingArgs) {
+                fprintf(stderr, "  arg: %s\n", a.UTF8String);
+            }
+            fflush(stderr);
+        }
+    }
+
     int argc = (int)_pendingArgs.count;
     char **argv = calloc((size_t)argc + 1, sizeof(char *));
     for (int i = 0; i < argc; i++) {
@@ -346,7 +380,9 @@ static void *qemu_pthread_trampoline(void *arg) {
     }
 
     if (self.onLog) {
-        self.onLog([NSString stringWithFormat:@"Launching QEMU (%d args, 3D=%d)...", argc, _pendingEnable3D ? 1 : 0]);
+        NSString *msg = [NSString stringWithFormat:@"Launching QEMU (%d args, 3D=%d)...", argc, _pendingEnable3D ? 1 : 0];
+        fprintf(stderr, "[bridge] %s\n", msg.UTF8String);
+        self.onLog(msg);
     }
 
     _sym.qemu_init(argc, argv);

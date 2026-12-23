@@ -77,11 +77,22 @@ struct VMSettingsView: View {
                             Text(img.fileName).tag(String?.some(img.fileName))
                         }
                     }
+                    if let iso = vm.installISOFileName?.lowercased(),
+                       iso.contains("gpu_drivers") || iso.contains("virtio") || iso.contains("unattend") {
+                        Text("⚠️ Выбран диск драйверов/unattend вместо Windows 11! Выберите tiny11_25H2_Oct25_arm64.iso.")
+                            .font(.caption2)
+                            .foregroundColor(WinARMTheme.danger)
+                    }
                     Picker("Драйверы VirtIO ISO", selection: $vm.driversISOFileName) {
                         Text("Нет").tag(String?.none)
                         ForEach(images.localImages) { img in
                             Text(img.fileName).tag(String?.some(img.fileName))
                         }
+                    }
+                    if let iso = vm.installISOFileName, iso == vm.driversISOFileName {
+                        Text("⚠️ Windows 11 ISO и Драйверы VirtIO ISO указывают на один и тот же файл.")
+                            .font(.caption2)
+                            .foregroundColor(WinARMTheme.warn)
                     }
                     Picker("Unattend ISO", selection: $vm.unattendISOFileName) {
                         Text("Нет").tag(String?.none)

@@ -4,12 +4,14 @@ import Combine
 enum JITStatus: Equatable {
     case active
     case txmReady
+    case tciNoJIT
     case unavailable
 
     var title: String {
         switch self {
         case .active: return "JIT Активен"
         case .txmReady: return "TXM + Отладчик готов"
+        case .tciNoJIT: return "Без JIT (TCI) — готов к запуску"
         case .unavailable: return "JIT не активирован"
         }
     }
@@ -18,6 +20,7 @@ enum JITStatus: Equatable {
         switch self {
         case .active: return "JIT ON"
         case .txmReady: return "TXM READY"
+        case .tciNoJIT: return "NO-JIT TCI"
         case .unavailable: return "JIT OFF"
         }
     }
@@ -26,6 +29,7 @@ enum JITStatus: Equatable {
 @MainActor
 final class JITManager: ObservableObject {
     @Published private(set) var status: JITStatus = .unavailable
+    @Published private(set) var isTCIBuild: Bool = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCIEnabled") as? Bool) ?? false
     @Published private(set) var csDebugged: Bool = false
     @Published private(set) var pTraced: Bool = false
     @Published private(set) var isIOS26Plus: Bool = false
@@ -48,6 +52,7 @@ final class JITManager: ObservableObject {
     }
 
     func refresh() {
+        isTCIBuild = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCIEnabled") as? Bool) ?? false
         let probe = winarm_probe_jit_and_memory()
         csDebugged = probe.cs_debugged
         pTraced = probe.p_traced
@@ -55,6 +60,11 @@ final class JITManager: ObservableObject {
         csFlagsHex = String(format: "0x%08X", probe.cs_flags)
         physicalRAMMB = Int(probe.physical_memory_bytes / (1024 * 1024))
         availableRAMMB = Int(probe.available_memory_bytes / (1024 * 1024))
+
+        if isTCIBuild {
+            status = .tciNoJIT
+            return
+        }
 
         if probe.is_ios26_plus {
             if probe.p_traced {

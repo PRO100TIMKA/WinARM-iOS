@@ -209,7 +209,7 @@ struct HomeView: View {
 
     private var jitColor: Color {
         switch jit.status {
-        case .active: return WinARMTheme.ok
+        case .active, .tciNoJIT: return WinARMTheme.ok
         case .txmReady: return WinARMTheme.accent
         case .unavailable: return WinARMTheme.warn
         }

@@ -151,6 +151,13 @@ final class QEMUEngine: ObservableObject {
             appendLog("RAM ограничена до \(safeRAMMB) MB (резерв под Jetsam/Metal 3D, доступно \(jit.availableRAMMB) MB).")
         }
 
+        let effectiveTBSize = jit.isTCIBuild
+            ? max(128, min(256, vm.tbSizeMB))
+            : max(128, min(1024, vm.tbSizeMB))
+        if jit.isTCIBuild && vm.tbSizeMB > 256 {
+            appendLog("TCI (без JIT): TB-кэш ограничен до \(effectiveTBSize) MB для защиты от Jetsam.")
+        }
+
         var args: [String] = [
             "qemu-system-aarch64",
             "-name", vm.name,
@@ -158,7 +165,7 @@ final class QEMUEngine: ObservableObject {
             "-no-user-config",
             "-nodefaults",
             "-M", "virt,highmem=on,gic-version=3",
-            "-accel", "tcg,thread=multi,tb-size=\(max(128, min(1024, vm.tbSizeMB)))",
+            "-accel", "tcg,thread=multi,tb-size=\(effectiveTBSize)",
             "-cpu", vm.cpuProfile.rawValue,
             "-smp", "cpus=\(max(1, min(6, vm.cpuCores))),sockets=1,cores=\(max(1, min(6, vm.cpuCores))),threads=1",
             "-m", "\(safeRAMMB)M",
@@ -221,29 +228,45 @@ final class QEMUEngine: ObservableObject {
             args += ["-device", "nvme,serial=WINARM0001,drive=hd0,bootindex=\(bootIndexDisk)"]
         }
 
-        // Optional Windows 11 install ISO
+        // Optional ISO drives (deduplicate to prevent QEMU file-lock exit errors)
+        var mountedISOs = Set<String>()
         if let isoName = vm.installISOFileName, let isoURL = images.url(for: isoName) {
+            let low = isoName.lowercased()
+            if low.contains("gpu_drivers") || low.contains("virtio") || low.contains("unattend") {
+                appendLog("ВНИМАНИЕ: в слот Windows 11 ISO выбран \(isoName) (это не образ Windows 11!).")
+            }
             let bootIndexCD = vm.bootFromISOFirst ? 1 : 3
             args += [
                 "-drive", "if=none,id=cd0,media=cdrom,readonly=on,file=\(isoURL.path)",
                 "-device", "usb-storage,drive=cd0,bus=usb.0,bootindex=\(bootIndexCD),removable=true",
             ]
+            mountedISOs.insert(isoName)
         }
 
         // Optional VirtIO / 3D GPU Drivers ISO
         if let drvName = vm.driversISOFileName, let drvURL = images.url(for: drvName) {
-            args += [
-                "-drive", "if=none,id=cd1,media=cdrom,readonly=on,file=\(drvURL.path)",
-                "-device", "usb-storage,drive=cd1,bus=usb.0,removable=true",
-            ]
+            if mountedISOs.contains(drvName) {
+                appendLog("Пропущен дубликат ISO в cd1: \(drvName) уже подключён в cd0.")
+            } else {
+                args += [
+                    "-drive", "if=none,id=cd1,media=cdrom,readonly=on,file=\(drvURL.path)",
+                    "-device", "usb-storage,drive=cd1,bus=usb.0,removable=true",
+                ]
+                mountedISOs.insert(drvName)
+            }
         }
 
         // Optional auto-generated unattend / TPM bypass ISO
         if let unattendName = vm.unattendISOFileName, let unattendURL = images.url(for: unattendName) {
-            args += [
-                "-drive", "if=none,id=cd2,media=cdrom,readonly=on,file=\(unattendURL.path)",
-                "-device", "usb-storage,drive=cd2,bus=usb.0,removable=true",
-            ]
+            if mountedISOs.contains(unattendName) {
+                appendLog("Пропущен дубликат ISO в cd2: \(unattendName) уже подключён.")
+            } else {
+                args += [
+                    "-drive", "if=none,id=cd2,media=cdrom,readonly=on,file=\(unattendURL.path)",
+                    "-device", "usb-storage,drive=cd2,bus=usb.0,removable=true",
+                ]
+                mountedISOs.insert(unattendName)
+            }
         }
 
         // Networking (SLIRP NAT)
@@ -297,6 +320,14 @@ final class QEMUEngine: ObservableObject {
 
         if vm.enableAudio {
             audioEngine.start()
+        }
+
+        if !jit.isTCIBuild && jit.status == .unavailable {
+            audioEngine.stop()
+            let msg = "В JIT-сборке сначала активируйте JIT через StikDebug + LocalDevVPN (нажмите на плашку «JIT не активирован» на главном экране), иначе iOS закроет приложение."
+            errorMessage = msg
+            appendLog("BLOCKED: \(msg)")
+            return
         }
 
         do {

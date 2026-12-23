@@ -81,11 +81,22 @@ struct VMCreatorSheet: View {
                             Text(img.fileName).tag(String?.some(img.fileName))
                         }
                     }
+                    if let iso = config.installISOFileName?.lowercased(),
+                       iso.contains("gpu_drivers") || iso.contains("virtio") || iso.contains("unattend") {
+                        Text("⚠️ Выбран диск драйверов/unattend вместо Windows 11! Выберите tiny11_25H2_Oct25_arm64.iso.")
+                            .font(.caption2)
+                            .foregroundColor(WinARMTheme.danger)
+                    }
                     Picker("Драйверы VirtIO ISO", selection: $config.driversISOFileName) {
                         Text("Не выбран").tag(String?.none)
                         ForEach(images.localImages) { img in
                             Text(img.fileName).tag(String?.some(img.fileName))
                         }
+                    }
+                    if let iso = config.installISOFileName, iso == config.driversISOFileName {
+                        Text("⚠️ Windows 11 ISO и Драйверы VirtIO ISO указывают на один и тот же файл.")
+                            .font(.caption2)
+                            .foregroundColor(WinARMTheme.warn)
                     }
                     Picker("Unattend / обход TPM ISO", selection: $config.unattendISOFileName) {
                         Text("Автосоздать win11-unattend.iso").tag(String?.none)

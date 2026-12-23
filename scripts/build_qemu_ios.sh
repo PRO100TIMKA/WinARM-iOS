@@ -24,6 +24,8 @@ UTM_PATCH_BASE="https://raw.githubusercontent.com/utmapp/UTM/${UTM_COMMIT}/patch
 # Build toggles (allow fast incremental CI stages)
 ENABLE_3D="${ENABLE_3D:-1}"
 ENABLE_DXMT="${ENABLE_DXMT:-1}"
+# ENABLE_TCI=1 builds QEMU with --enable-tcg-interpreter (NO JIT / NO PROT_EXEC / NO brk #0x69 / works without StikDebug)
+ENABLE_TCI="${ENABLE_TCI:-1}"
 # Optional stage filter: all | deps | llvm15 | dxmt | qemu_stage
 STAGE="${STAGE:-all}"
 
@@ -547,8 +549,16 @@ fi
 # =============================================================================
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
+QEMU_TCG_FLAGS=(--enable-tcg)
+if [[ "$ENABLE_TCI" == "1" ]]; then
+  echo "[TCG] Building QEMU in NO-JIT TCI interpreter mode (--enable-tcg-interpreter)"
+  QEMU_TCG_FLAGS+=(--enable-tcg-interpreter)
+else
+  echo "[TCG] Building QEMU in native JIT TCG mode (requires StikDebug/JIT on iOS)"
+fi
+
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms4"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_tci_${ENABLE_TCI}_syms5"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
@@ -578,7 +588,7 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
       --cpu=aarch64 \
       --target-list=aarch64-softmmu \
       --enable-shared-lib \
-      --enable-tcg \
+      "${QEMU_TCG_FLAGS[@]}" \
       --enable-slirp \
       --enable-zstd \
       --enable-ucontext \
@@ -607,6 +617,11 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
     test -n "$QEMU_DYLIB"
     echo "[diag] Found built QEMU dylib: $QEMU_DYLIB"
+    echo "[diag] CONFIG_TCG_INTERPRETER in config-host.h:"
+    grep -E "CONFIG_TCG_INTERPRETER|CONFIG_TCG_THREADED_INTERPRETER" config-host.h 2>&1 || true
+    if [[ "$ENABLE_TCI" == "1" ]]; then
+      grep -q "define CONFIG_TCG_INTERPRETER 1" config-host.h || { echo "ERROR: CONFIG_TCG_INTERPRETER was NOT enabled!" >&2; exit 1; }
+    fi
     echo "[diag] Generated system/qemu-ld64.symbols:"
     cat system/qemu-ld64.symbols 2>&1 || true
     echo "[diag] winarm/qemu symbols in RAW $QEMU_DYLIB (before strip):"
