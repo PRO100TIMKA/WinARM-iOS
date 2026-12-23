@@ -620,7 +620,8 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     echo "[diag] CONFIG_TCG_INTERPRETER in config-host.h:"
     grep -E "CONFIG_TCG_INTERPRETER|CONFIG_TCG_THREADED_INTERPRETER" config-host.h 2>&1 || true
     if [[ "$ENABLE_TCI" == "1" ]]; then
-      grep -q "define CONFIG_TCG_INTERPRETER 1" config-host.h || { echo "ERROR: CONFIG_TCG_INTERPRETER was NOT enabled!" >&2; exit 1; }
+      grep -Eq "^#define CONFIG_TCG_INTERPRETER([[:space:]]|$)" config-host.h || { echo "ERROR: CONFIG_TCG_INTERPRETER was NOT enabled!" >&2; exit 1; }
+      echo "[diag] Confirmed: CONFIG_TCG_INTERPRETER is defined (NO-JIT TCI build)!"
     fi
     echo "[diag] Generated system/qemu-ld64.symbols:"
     cat system/qemu-ld64.symbols 2>&1 || true
