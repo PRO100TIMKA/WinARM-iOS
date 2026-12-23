@@ -102,13 +102,43 @@ def main() -> None:
     # in build_target('qemu-' + target, ...) by compiling them via meson's -Wl,-force_load? No:
     # verify winarm_export_args appears directly in build.ninja link_args.
 
-    # Ensure shared library exports all winarm_* symbols even when link maps apply.
-    syms = qemu_dir / "qemu-system.syms"
-    if syms.exists():
-        txt = syms.read_text(encoding="utf-8")
-        if "winarm_*" not in txt:
-            syms.write_text(txt.replace("};", "  winarm_*;\n};", 1), encoding="utf-8")
-            print(f"[patch] Exported winarm_* in {syms}")
+    # Export all WinARM bridge + audio symbols via system/qemu.symbols
+    # (system/meson.build feeds it through sed into -Wl,-exported_symbols_list,system/qemu-ld64.symbols;
+    # the sed pattern only matches explicit identifiers, NOT globs like winarm_*).
+    winarm_symbols = [
+        "winarm_set_callbacks",
+        "winarm_bridge_version",
+        "winarm_init_gl_display",
+        "winarm_attach_console",
+        "winarm_detach_console",
+        "winarm_gl_frame_done",
+        "winarm_gl_set_paused",
+        "winarm_set_refresh_hz",
+        "winarm_send_key_qcode",
+        "winarm_send_mouse_abs",
+        "winarm_send_mouse_rel",
+        "winarm_send_mouse_btn",
+        "winarm_send_scroll",
+        "winarm_request_powerdown",
+        "winarm_request_reset",
+        "winarm_request_quit",
+        "winarm_send_hmp_async",
+        "winarm_audio_dispatch",
+        "winarm_audio_force_link",
+    ]
+    syms = qemu_dir / "system/qemu.symbols"
+    if not syms.exists():
+        raise RuntimeError(f"[patch] Expected QEMU symbol list not found: {syms}")
+    txt = syms.read_text(encoding="utf-8")
+    missing = [s for s in winarm_symbols if f"  {s};" not in txt]
+    if missing:
+        insertion = "".join(f"  {s};\n" for s in missing)
+        if "};" not in txt:
+            raise RuntimeError(f"[patch] Closing '}};' not found in {syms}")
+        syms.write_text(txt.replace("};", f"{insertion}}};", 1), encoding="utf-8")
+        print(f"[patch] Exported {len(missing)} winarm symbols in {syms}")
+    else:
+        print(f"[patch] All winarm symbols already exported in {syms}")
 
     print("[patch] WinARM 2D+3D bridge successfully integrated into QEMU.")
 

@@ -548,7 +548,7 @@ fi
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms3"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_syms4"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
@@ -607,18 +607,10 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
     test -n "$QEMU_DYLIB"
     echo "[diag] Found built QEMU dylib: $QEMU_DYLIB"
-    echo "[diag] winarm symbols in ui_winarm_bridge.c.o:"
-    nm -gU libcommon.a.p/ui_winarm_bridge.c.o 2>&1 || true
-    echo "[diag] winarm symbols in audio_winarmaudio.c.o:"
-    nm -gU libcommon.a.p/audio_winarmaudio.c.o 2>&1 || true
-    echo "[diag] grep winarm in build.ninja:"
-    grep -n "winarm" build.ninja | head -n 30 || true
-    echo "[diag] build.ninja link line for libqemu-aarch64-softmmu.dylib:"
-    grep -n -A 4 "^build libqemu-aarch64-softmmu.dylib:" build.ninja || true
-    echo "[diag] winarm symbols in RAW $QEMU_DYLIB (before strip):"
-    nm -gU "$QEMU_DYLIB" | grep -E 'winarm|qemu_init|qemu_main_loop' || true
-    echo "[diag] ALL (incl local/hidden) winarm symbols in RAW $QEMU_DYLIB:"
-    nm "$QEMU_DYLIB" | grep -i winarm | head -n 30 || true
+    echo "[diag] Generated system/qemu-ld64.symbols:"
+    cat system/qemu-ld64.symbols 2>&1 || true
+    echo "[diag] winarm/qemu symbols in RAW $QEMU_DYLIB (before strip):"
+    nm -gU "$QEMU_DYLIB" | grep -E 'winarm|qemu_init|qemu_main_loop|qemu_cleanup' || true
     cp -f "$QEMU_DYLIB" "$PREFIX/lib/libqemu-aarch64-softmmu.dylib"
   )
   rm -f "$PREFIX/lib/.winarm_qemu_3d_"*
