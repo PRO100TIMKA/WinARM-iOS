@@ -34,7 +34,7 @@ enum UnattendISOBuilder {
                 </RunSynchronousCommand>
                 <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
                   <Order>6</Order>
-                  <Path>cmd /c for %d in (C D E F G H I J K) do if exist %d:\\viostor\\w11\\ARM64\\viostor.inf drvload %d:\\viostor\\w11\\ARM64\\viostor.inf</Path>
+                  <Path>cmd /c for %d in (D E F G) do if exist %d:\\viostor\\w11\\ARM64\\viostor.inf drvload %d:\\viostor\\w11\\ARM64\\viostor.inf</Path>
                 </RunSynchronousCommand>
               </RunSynchronous>
             </component>

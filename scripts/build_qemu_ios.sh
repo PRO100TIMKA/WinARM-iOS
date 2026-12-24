@@ -24,8 +24,16 @@ UTM_PATCH_BASE="https://raw.githubusercontent.com/utmapp/UTM/${UTM_COMMIT}/patch
 # Build toggles (allow fast incremental CI stages)
 ENABLE_3D="${ENABLE_3D:-1}"
 ENABLE_DXMT="${ENABLE_DXMT:-1}"
-# ENABLE_TCI=1 builds QEMU with --enable-tcg-interpreter (NO JIT / NO PROT_EXEC / NO brk #0x69 / works without StikDebug)
-ENABLE_TCI="${ENABLE_TCI:-1}"
+# TCG_MODE: tcti (UTM SE ARM64 threaded SIMD interpreter, NO JIT, fastest without StikDebug)
+#         | tci  (classic QEMU bytecode interpreter, NO JIT)
+#         | jit  (native TCG JIT, requires StikDebug/TXM on iOS 26)
+TCG_MODE="${TCG_MODE:-tcti}"
+# Legacy fallback if caller sets ENABLE_TCI=1/0 without TCG_MODE
+if [[ "${TCG_MODE}" == "tcti" && "${ENABLE_TCI:-}" == "0" ]]; then
+  TCG_MODE="jit"
+elif [[ "${ENABLE_TCI:-}" == "1" && "${TCG_MODE}" == "jit" ]]; then
+  TCG_MODE="tci"
+fi
 # Optional stage filter: all | deps | llvm15 | dxmt | qemu_stage
 STAGE="${STAGE:-all}"
 
@@ -550,15 +558,22 @@ fi
 # Phase C: QEMU 10.0.12 (utmapp/qemu with iOS 26 TXM brk #0x69 + WinARM 2D/3D bridge)
 # =============================================================================
 QEMU_TCG_FLAGS=(--enable-tcg)
-if [[ "$ENABLE_TCI" == "1" ]]; then
-  echo "[TCG] Building QEMU in NO-JIT TCI interpreter mode (--enable-tcg-interpreter)"
+QEMU_EXTRA_CFLAGS="$COMMON_CFLAGS"
+QEMU_EXTRA_LDFLAGS="$COMMON_LDFLAGS"
+if [[ "$TCG_MODE" == "tcti" ]]; then
+  echo "[TCG] Building QEMU in NO-JIT AArch64 TCTI threaded SIMD interpreter mode (UTM SE engine)"
+  QEMU_TCG_FLAGS+=(--enable-tcg-threaded-interpreter)
+  QEMU_EXTRA_CFLAGS="$COMMON_CFLAGS -Wno-unused-command-line-argument"
+  QEMU_EXTRA_LDFLAGS="$COMMON_LDFLAGS -Wl,-no_deduplicate -Wl,-random_uuid -Wl,-no_compact_unwind"
+elif [[ "$TCG_MODE" == "tci" ]]; then
+  echo "[TCG] Building QEMU in NO-JIT classic TCI interpreter mode (--enable-tcg-interpreter)"
   QEMU_TCG_FLAGS+=(--enable-tcg-interpreter)
 else
   echo "[TCG] Building QEMU in native JIT TCG mode (requires StikDebug/JIT on iOS)"
 fi
 
 QEMU_DIR="$WORK_DIR/qemu-10.0.12-utm"
-QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_tci_${ENABLE_TCI}_syms5"
+QEMU_MARKER="$PREFIX/lib/.winarm_qemu_3d_${ENABLE_3D}_tcg_${TCG_MODE}_syms6"
 if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]; then
   if [[ ! -f "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" ]]; then
     curl -fSL --retry 4 --retry-delay 5 -o "$WORK_DIR/src/qemu-10.0.12-utm.tar.xz" "$QEMU_SRC"
@@ -576,6 +591,9 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
   patch -d "$QEMU_DIR" -p1 < "$WORK_DIR/patches/qemu-10.0.12-utm.patch"
   echo "[patch] Applying WinARM 2D+3D Metal/ANGLE Display/Input/Audio bridge"
   python3 "$PATCHES_DIR/apply_winarm_patch.py" "$QEMU_DIR" "$PATCHES_DIR"
+  if [[ -f "$QEMU_DIR/tcg/aarch64-tcti/tcti-gadget-gen.py" ]]; then
+    chmod +x "$QEMU_DIR/tcg/aarch64-tcti/tcti-gadget-gen.py"
+  fi
 
   export MESON="$(command -v meson)"
   rm -rf "$QEMU_DIR/_build"
@@ -607,8 +625,8 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
       --disable-werror \
       --disable-debug-info \
       --disable-tools \
-      --extra-cflags="$COMMON_CFLAGS" \
-      --extra-ldflags="$COMMON_LDFLAGS" \
+      --extra-cflags="$QEMU_EXTRA_CFLAGS" \
+      --extra-ldflags="$QEMU_EXTRA_LDFLAGS" \
       --cc="$CC_BIN $TARGET_TRIPLE" \
       --cxx="$CXX_BIN $TARGET_TRIPLE" \
       --objcc="$CC_BIN $TARGET_TRIPLE"
@@ -617,9 +635,12 @@ if [[ ! -f "$PREFIX/lib/libqemu-aarch64-softmmu.dylib" || ! -f "$QEMU_MARKER" ]]
     QEMU_DYLIB="$(find . -maxdepth 2 -name 'libqemu-aarch64-softmmu*.dylib' | head -n 1)"
     test -n "$QEMU_DYLIB"
     echo "[diag] Found built QEMU dylib: $QEMU_DYLIB"
-    echo "[diag] CONFIG_TCG_INTERPRETER in config-host.h:"
+    echo "[diag] TCG config flags in config-host.h:"
     grep -E "CONFIG_TCG_INTERPRETER|CONFIG_TCG_THREADED_INTERPRETER" config-host.h 2>&1 || true
-    if [[ "$ENABLE_TCI" == "1" ]]; then
+    if [[ "$TCG_MODE" == "tcti" ]]; then
+      grep -Eq "^#define CONFIG_TCG_THREADED_INTERPRETER([[:space:]]|$)" config-host.h || { echo "ERROR: CONFIG_TCG_THREADED_INTERPRETER was NOT enabled!" >&2; exit 1; }
+      echo "[diag] Confirmed: CONFIG_TCG_THREADED_INTERPRETER is defined (NO-JIT AArch64 TCTI build)!"
+    elif [[ "$TCG_MODE" == "tci" ]]; then
       grep -Eq "^#define CONFIG_TCG_INTERPRETER([[:space:]]|$)" config-host.h || { echo "ERROR: CONFIG_TCG_INTERPRETER was NOT enabled!" >&2; exit 1; }
       echo "[diag] Confirmed: CONFIG_TCG_INTERPRETER is defined (NO-JIT TCI build)!"
     fi

@@ -18,6 +18,7 @@ final class InputManager: NSObject, ObservableObject {
     private var lastPanPoint: CGPoint = .zero
     private var lastScrollY: CGFloat = 0
     private var gamepadTimer: Timer?
+    private var sendTextTask: Task<Void, Never>?
     private var lastStickMoveX: Float = 0
     private var lastStickMoveY: Float = 0
 
@@ -31,6 +32,7 @@ final class InputManager: NSObject, ObservableObject {
     deinit {
         NotificationCenter.default.removeObserver(self)
         gamepadTimer?.invalidate()
+        sendTextTask?.cancel()
     }
 
     func attachGestures(to view: UIView) {
@@ -190,20 +192,48 @@ final class InputManager: NSObject, ObservableObject {
     }
 
     func sendText(_ text: String) {
-        var delay: Double = 0
-        for ch in text {
-            let seq = QKeyCode.sequence(for: ch)
-            for (code, shifted) in seq {
-                let d = delay
-                DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
-                    if shifted { self?.bridge.sendKeyQCode(QKeyCode.shift.rawValue, down: true) }
-                    self?.bridge.sendKeyQCode(code.rawValue, down: true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                        self?.bridge.sendKeyQCode(code.rawValue, down: false)
-                        if shifted { self?.bridge.sendKeyQCode(QKeyCode.shift.rawValue, down: false) }
+        let chars = Array(text)
+        guard !chars.isEmpty else { return }
+        // Sequential async sender prevents QEMU USB HID from dropping repeated double letters (e.g. "bootaa64.efi").
+        sendTextTask?.cancel()
+        sendTextTask = Task { @MainActor [weak self] in
+            var prevCode: QKeyCode? = nil
+            for ch in chars {
+                if Task.isCancelled { break }
+                guard let self = self else { break }
+                let seq = QKeyCode.sequence(for: ch)
+                for (code, shifted) in seq {
+                    if Task.isCancelled { break }
+                    if prevCode == code {
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+                    } else if prevCode != nil {
+                        try? await Task.sleep(nanoseconds: 65_000_000)
                     }
+                    if shifted {
+                        self.bridge.sendKeyQCode(QKeyCode.shift.rawValue, down: true)
+                        try? await Task.sleep(nanoseconds: 25_000_000)
+                    }
+                    self.bridge.sendKeyQCode(code.rawValue, down: true)
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                    self.bridge.sendKeyQCode(code.rawValue, down: false)
+                    if shifted {
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        self.bridge.sendKeyQCode(QKeyCode.shift.rawValue, down: false)
+                    }
+                    prevCode = code
                 }
-                delay += 0.045
+            }
+        }
+    }
+
+    func sendBootCDKeys() {
+        Task { @MainActor [weak self] in
+            for _ in 0..<4 {
+                guard let self = self else { return }
+                self.bridge.sendKeyQCode(QKeyCode.ret.rawValue, down: true)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                self.bridge.sendKeyQCode(QKeyCode.ret.rawValue, down: false)
+                try? await Task.sleep(nanoseconds: 180_000_000)
             }
         }
     }

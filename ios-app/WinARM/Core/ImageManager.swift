@@ -78,7 +78,18 @@ final class ImageManager: NSObject, ObservableObject, URLSessionDownloadDelegate
         config.timeoutIntervalForResource = 60 * 60 * 6
         config.waitsForConnectivity = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        cleanupOrphanTempFiles()
         scanLocalImages()
+    }
+
+    private func cleanupOrphanTempFiles() {
+        let dir = imagesDir()
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for u in items {
+            if u.pathExtension == "importing" || u.lastPathComponent.hasSuffix(".tmp") {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
     }
 
     func imagesDir() -> URL {
@@ -206,11 +217,27 @@ final class ImageManager: NSObject, ObservableObject, URLSessionDownloadDelegate
     func importLocalISO(from sourceURL: URL) throws {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
-        let dst = imagesDir().appendingPathComponent(sourceURL.lastPathComponent)
-        if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
+        let srcSize = Int64((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let freeBytes = VMStore.availableDiskBytes()
+        if srcSize > 0 && freeBytes > 0 && freeBytes < srcSize + 256 * 1024 * 1024 {
+            throw NSError(domain: "WinARM", code: 31, userInfo: [
+                NSLocalizedDescriptionKey: "Недостаточно места для импорта (\(ByteCountFormatter.string(fromByteCount: srcSize, countStyle: .file))). Освободите память на iPhone."
+            ])
         }
-        try FileManager.default.copyItem(at: sourceURL, to: dst)
+        let dst = imagesDir().appendingPathComponent(sourceURL.lastPathComponent)
+        let tmp = imagesDir().appendingPathComponent("\(sourceURL.lastPathComponent).importing")
+        let fm = FileManager.default
+        try? fm.removeItem(at: tmp)
+        do {
+            try fm.copyItem(at: sourceURL, to: tmp)
+            if fm.fileExists(atPath: dst.path) {
+                try fm.removeItem(at: dst)
+            }
+            try fm.moveItem(at: tmp, to: dst)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
         scanLocalImages()
         DispatchQueue.main.async {
             self.statusMessage = "Импортирован: \(dst.lastPathComponent)"
@@ -285,6 +312,16 @@ final class ImageManager: NSObject, ObservableObject, URLSessionDownloadDelegate
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         guard let name = fileNamesByTaskId[downloadTask.taskIdentifier] else { return }
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            DispatchQueue.main.async {
+                self.tasks.removeValue(forKey: name)
+                if let idx = self.activeDownloads.firstIndex(where: { $0.id == name }) {
+                    self.activeDownloads[idx].errorMessage = "Ошибка сервера HTTP \(http.statusCode)"
+                    self.activeDownloads[idx].speedBytesPerSec = 0
+                }
+            }
+            return
+        }
         let dst = imagesDir().appendingPathComponent(name)
         do {
             if FileManager.default.fileExists(atPath: dst.path) {

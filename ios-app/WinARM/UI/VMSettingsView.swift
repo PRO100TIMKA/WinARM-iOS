@@ -9,6 +9,7 @@ struct VMSettingsView: View {
     @State var vm: VMConfig
     @State private var newHostPort = ""
     @State private var newGuestPort = ""
+    @State private var saveError: String? = nil
 
     var body: some View {
         NavigationView {
@@ -33,6 +34,10 @@ struct VMSettingsView: View {
                         ), in: 1024...8192, step: 256)
                     }
                     Stepper("TCG TB-кэш: \(vm.tbSizeMB) MB", value: $vm.tbSizeMB, in: 128...1024, step: 128)
+                    let freeGB = Double(VMStore.availableDiskBytes()) / 1_073_741_824.0
+                    Text(String(format: "Свободно на iPhone: %.1f ГБ", freeGB))
+                        .font(.caption2)
+                        .foregroundColor(freeGB > 0 && freeGB < 12 ? WinARMTheme.danger : WinARMTheme.textSecondary)
                 }
 
                 Section("Экран и Metal 3D") {
@@ -159,11 +164,20 @@ struct VMSettingsView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Сохранить") {
-                        try? store.save(vm)
-                        dismiss()
+                        do {
+                            try store.save(vm)
+                            dismiss()
+                        } catch {
+                            saveError = error.localizedDescription
+                        }
                     }
                     .bold()
                 }
+            }
+            .alert("Ошибка сохранения", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
             }
             .onAppear { images.scanLocalImages() }
         }

@@ -33,6 +33,10 @@ struct VMCreatorSheet: View {
                             .foregroundColor(WinARMTheme.textSecondary)
                     }
                     Stepper("Виртуальный диск: \(config.diskSizeGB) GB", value: $config.diskSizeGB, in: 16...256, step: 8)
+                    let freeGB = Double(VMStore.availableDiskBytes()) / 1_073_741_824.0
+                    Text(String(format: "Свободно на iPhone: %.1f ГБ (для установки Win11 нужно ~12–15 ГБ)", freeGB))
+                        .font(.caption2)
+                        .foregroundColor(freeGB > 0 && freeGB < 12 ? WinARMTheme.danger : WinARMTheme.textSecondary)
                     Picker("Формат диска", selection: $config.diskFormat) {
                         ForEach(DiskFormat.allCases) { f in
                             Text(f.displayName).tag(f)
@@ -130,15 +134,24 @@ struct VMCreatorSheet: View {
             .onAppear {
                 jit.refresh()
                 config = VMConfig.iPhone17ProMaxPreset(ramBudgetMB: jit.recommendedMaxVMRAMMB)
+                if jit.isTCIBuild && config.ramMB > 4096 {
+                    config.ramMB = 4096
+                }
+                if jit.isTCIBuild {
+                    config.targetFPS = 60
+                    config.tbSizeMB = jit.tcgMode == "tcti" ? 384 : 256
+                }
                 if let winISO = images.localImages.first(where: {
                     let n = $0.fileName.lowercased()
-                    return (n.contains("win11") || n.contains("windows") || n.contains("tiny11")) && !n.contains("unattend") && !n.contains("gpu_drivers")
+                    return (n.contains("win11") || n.contains("windows") || n.contains("tiny11")) && !n.contains("unattend") && !n.contains("gpu_drivers") && !n.contains("virtio") && !n.contains("guest-tools")
                 }) {
                     config.installISOFileName = winISO.fileName
                 }
                 if let drvISO = images.localImages.first(where: {
+                    $0.fileName.lowercased().contains("ios_gpu_drivers")
+                }) ?? images.localImages.first(where: {
                     let n = $0.fileName.lowercased()
-                    return n.contains("ios_gpu_drivers") || n.contains("virtio") || n.contains("guest-tools")
+                    return n.contains("virtio") || n.contains("guest-tools")
                 }) {
                     config.driversISOFileName = drvISO.fileName
                 }
@@ -156,9 +169,8 @@ struct VMCreatorSheet: View {
             do {
                 var finalConfig = config
                 if finalConfig.unattendISOFileName == nil {
-                    if let url = try? images.generateUnattendISO() {
-                        finalConfig.unattendISOFileName = url.lastPathComponent
-                    }
+                    let url = try images.generateUnattendISO()
+                    finalConfig.unattendISOFileName = url.lastPathComponent
                 }
                 _ = try await store.createVMWithDisk(finalConfig)
                 await MainActor.run {

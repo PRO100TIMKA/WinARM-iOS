@@ -6,16 +6,40 @@ final class VMAudioEngine {
     private let ring = AudioRingBuffer(capacityFrames: 24576)
     private var sourceNode: AVAudioSourceNode?
     private var isStarted = false
+    private var interruptionObserver: NSObjectProtocol?
     private(set) var samplesPlayed: Int64 = 0
     private var convertScratch = [Float](repeating: 0, count: 8192)
+
+    deinit {
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     func start() {
         guard !isStarted else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setPreferredSampleRate(48000)
-        try? session.setPreferredIOBufferDuration(0.005)
+        // 20 ms buffer cuts audio render wakeups 4x vs 5 ms, freeing CPU headroom for QEMU TCG/TCTI.
+        try? session.setPreferredIOBufferDuration(0.020)
         try? session.setActive(true)
+
+        if interruptionObserver == nil {
+            interruptionObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self = self,
+                      let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .ended && self.isStarted && !self.engine.isRunning {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    try? self.engine.start()
+                }
+            }
+        }
 
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return }
         let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in

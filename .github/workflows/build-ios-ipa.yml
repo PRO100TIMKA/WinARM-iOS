@@ -30,11 +30,15 @@ on:
         required: false
         type: boolean
         default: true
-      enable_tci:
-        description: "Build QEMU with TCG Interpreter (NO JIT needed, works without StikDebug)"
+      tcg_mode:
+        description: "TCG engine mode: tcti (fastest NO-JIT, UTM SE engine), tci (classic NO-JIT), jit (requires StikDebug)"
         required: false
-        type: boolean
-        default: true
+        type: choice
+        options:
+          - tcti
+          - tci
+          - jit
+        default: tcti
       force_rebuild_qemu:
         description: "Force rebuild QEMU iOS sysroot (ignore cache)"
         required: false
@@ -52,7 +56,7 @@ jobs:
     env:
       ENABLE_3D: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_3d == false) && '0' || '1' }}
       ENABLE_DXMT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_dxmt == false) && '0' || '1' }}
-      ENABLE_TCI: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.enable_tci == false) && '0' || '1' }}
+      TCG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tcg_mode || 'tcti' }}
 
     steps:
       - name: Checkout repository
@@ -63,7 +67,7 @@ jobs:
           echo "event_name=${{ github.event_name }}"
           echo "ENABLE_3D=$ENABLE_3D"
           echo "ENABLE_DXMT=$ENABLE_DXMT"
-          echo "ENABLE_TCI=$ENABLE_TCI"
+          echo "TCG_MODE=$TCG_MODE"
 
       - name: Restore cached final QEMU 3D sysroot
         id: cache-sysroot
@@ -73,7 +77,7 @@ jobs:
           path: |
             ios-app/Sysroot
             build-ios-arm64/prefix
-          key: winarm-sysroot-ios-arm64-v4-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-tci-${{ env.ENABLE_TCI }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
+          key: winarm-sysroot-ios-arm64-v5-3d-${{ env.ENABLE_3D }}-dxmt-${{ env.ENABLE_DXMT }}-tcg-${{ env.TCG_MODE }}-${{ hashFiles('scripts/build_qemu_ios.sh', 'native-patches/**') }}
 
       - name: Restore cached full GPU deps prefix (after DXMT)
         id: cache-gpu-prefix
@@ -166,10 +170,21 @@ jobs:
 
       - name: Verify staged QEMU + 3D sysroot & exported symbols (nm -gU)
         run: |
-          echo "Verifying ENABLE_3D=$ENABLE_3D ENABLE_DXMT=$ENABLE_DXMT ENABLE_TCI=$ENABLE_TCI"
+          echo "Verifying ENABLE_3D=$ENABLE_3D ENABLE_DXMT=$ENABLE_DXMT TCG_MODE=$TCG_MODE"
           ls -lh ios-app/Sysroot/lib/ ios-app/Sysroot/firmware/
           test -f ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib
           test -f ios-app/Sysroot/firmware/edk2-aarch64-code.fd
+          if [ "$TCG_MODE" = "tcti" ] || [ "$TCG_MODE" = "tci" ]; then
+            python3 - <<'PY'
+          import struct, pathlib, sys
+          q = pathlib.Path("ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib").read_bytes()
+          brk69 = q.count(struct.pack("<I", 0xd4200d20))
+          brkf00d = q.count(struct.pack("<I", 0xd43e01a0))
+          print(f"NO-JIT binary scan: brk #0x69={brk69}, brk #0xf00d={brkf00d}, vm_remap_jit={b'vm_remap for jit splitwx' in q}")
+          if brk69 != 0 or brkf00d != 0 or (b'vm_remap for jit splitwx' in q):
+              sys.exit("ERROR: JIT trap instructions found in NO-JIT build!")
+          PY
+          fi
           echo "Verifying exported QEMU + WinARM bridge + audio symbols (nm -gU):"
           EXPORTS="$(nm -gU ios-app/Sysroot/lib/libqemu-aarch64-softmmu.dylib | awk '{print $NF}')"
           for sym in _qemu_init _qemu_main_loop _qemu_cleanup \
@@ -222,6 +237,83 @@ jobs:
               esac
             done
           done
+
+      - name: Run automated unit tests (QCOW2 v3, Unattend ISO + XML, QKeyCodes)
+        working-directory: ios-app
+        run: |
+          cat > /tmp/main.swift <<'SWIFT'
+          import Foundation
+
+          let tmp = URL(fileURLWithPath: "/tmp/winarm_test_out", isDirectory: true)
+          try? FileManager.default.removeItem(at: tmp)
+          try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+          // 1. QCOW2 v3 64 GiB
+          let qcowURL = tmp.appendingPathComponent("test64.qcow2")
+          try QCOW2Builder.createEmptyQCOW2(at: qcowURL, virtualSizeBytes: 64 * 1024 * 1024 * 1024)
+          print("[test] QCOW2 created: \(try Data(contentsOf: qcowURL).count) bytes")
+
+          // 2. Unattend ISO
+          let isoURL = tmp.appendingPathComponent("win11-unattend.iso")
+          try UnattendISOBuilder.buildWin11UnattendISO(to: isoURL)
+          print("[test] Unattend ISO created: \(try Data(contentsOf: isoURL).count) bytes")
+
+          // 3. QKeyCode typing coverage
+          let requiredChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 :/\\.-_\"'[]{}|?<>^~`!@#$%&*()+=;\n\t"
+          var missing: [Character] = []
+          for ch in requiredChars {
+              if QKeyCode.sequence(for: ch).isEmpty {
+                  missing.append(ch)
+              }
+          }
+          precondition(missing.isEmpty, "Missing QKeyCode mappings: \(missing)")
+          print("[test] QKeyCode sequence coverage OK (\(requiredChars.count) chars)")
+          SWIFT
+          swiftc -O WinARM/Core/QCOW2Builder.swift WinARM/Core/UnattendISOBuilder.swift WinARM/Core/QKeyCodes.swift /tmp/main.swift -o /tmp/winarm_tests
+          /tmp/winarm_tests
+          python3 - <<'PY'
+          import struct, subprocess, pathlib
+          # Strict QCOW2 v3 header/refcount/L1 validation
+          d = pathlib.Path("/tmp/winarm_test_out/test64.qcow2").read_bytes()
+          magic, ver, bf_off, bf_sz, cb, size, crypt, l1_sz, l1_off, rt_off, rt_cl, nb_snap, snap_off, incompat, compat, autoclear, rc_ord, hdr_len = struct.unpack_from(">IIQIIQIIQQIIQQQQII", d, 0)
+          assert magic == 0x514649fb, f"bad magic {hex(magic)}"
+          assert ver == 3, f"bad ver {ver}"
+          assert cb == 16, f"bad cluster_bits {cb}"
+          assert size == 64 * 1024**3, f"bad virtual size {size}"
+          assert l1_sz == 128, f"bad l1_size {l1_sz}"
+          assert l1_off == 0x30000 and rt_off == 0x10000 and rt_cl == 1
+          assert rc_ord == 4 and hdr_len == 104
+          assert len(d) == 4 * 65536, f"bad file size {len(d)}"
+          rt0 = struct.unpack_from(">Q", d, 0x10000)[0]
+          assert rt0 == 0x20000, f"bad refcount table[0]: {hex(rt0)}"
+          rcs = struct.unpack_from(">5H", d, 0x20000)
+          assert rcs == (1, 1, 1, 1, 0), f"bad refcounts: {rcs}"
+          print("[test] QCOW2 v3 spec validation PASSED!")
+
+          # Strict ISO-9660 + XML validation
+          iso = pathlib.Path("/tmp/winarm_test_out/win11-unattend.iso").read_bytes()
+          assert iso[16*2048 + 1 : 16*2048 + 6] == b"CD001", "Missing CD001 PVD"
+          assert iso[17*2048] == 0xFF, "Missing volume terminator"
+          # Parse root dir record entries (sector 20)
+          root = iso[20*2048 : 21*2048]
+          pos = 0
+          found = {}
+          while pos < len(root) and root[pos] != 0:
+              rlen = root[pos]
+              lba = struct.unpack_from("<I", root, pos + 2)[0]
+              sz = struct.unpack_from("<I", root, pos + 10)[0]
+              nlen = root[pos + 32]
+              name = root[pos + 33 : pos + 33 + nlen]
+              if name not in (b"\x00", b"\x01"):
+                  found[name.decode("ascii")] = iso[lba*2048 : lba*2048 + sz]
+              pos += rlen
+          assert "AUTOUNATTEND.XML;1" in found, f"Missing AUTOUNATTEND.XML in {list(found)}"
+          assert "POSTINSTALL.PS1;1" in found, f"Missing POSTINSTALL.PS1 in {list(found)}"
+          xml_path = pathlib.Path("/tmp/winarm_test_out/autounattend.xml")
+          xml_path.write_bytes(found["AUTOUNATTEND.XML;1"])
+          subprocess.check_call(["xmllint", "--noout", str(xml_path)])
+          print("[test] ISO-9660 + xmllint validation PASSED:", list(found))
+          PY
 
       - name: Generate Xcode project via XcodeGen
         working-directory: ios-app
@@ -280,7 +372,7 @@ jobs:
           gzip -9 -c "Sysroot/firmware/edk2-aarch64-code.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-aarch64-code.fd.gz" && \
           gzip -9 -c "Sysroot/firmware/edk2-arm-vars.fd" > "Payload/${APP_NAME}.app/Firmware/edk2-arm-vars.fd.gz" && \
           RAW_BIOS="https://raw.githubusercontent.com/utmapp/qemu/v10.0.12-utm/pc-bios" && \
-          for rom in vgabios-ramfb.bin vgabios-virtio.bin vgabios-stdvga.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom efi-rtl8139.rom pxe-virtio.rom pxe-e1000.rom; do
+          for rom in vgabios-ramfb.bin vgabios-virtio.bin vgabios-stdvga.bin vgabios-bochs-display.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom efi-rtl8139.rom pxe-virtio.rom pxe-e1000.rom; do
             echo "Bundling pc-bios/$rom..."
             curl -fSL --retry 4 --retry-delay 2 -o "Payload/${APP_NAME}.app/Firmware/$rom" "$RAW_BIOS/$rom"
           done && \
@@ -288,13 +380,15 @@ jobs:
           test -s "Payload/${APP_NAME}.app/Firmware/efi-e1000e.rom" && \
           test -s "Payload/${APP_NAME}.app/Firmware/efi-virtio.rom" && \
           ls -lh "Payload/${APP_NAME}.app/Firmware/" && \
-          if [ "$ENABLE_TCI" = "1" ]; then
+          if [ "$TCG_MODE" = "tcti" ] || [ "$TCG_MODE" = "tci" ]; then
             /usr/libexec/PlistBuddy -c "Set :WinARMTCIEnabled true" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Add :WinARMTCIEnabled bool true" "Payload/${APP_NAME}.app/Info.plist"
           else
             /usr/libexec/PlistBuddy -c "Set :WinARMTCIEnabled false" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
               || /usr/libexec/PlistBuddy -c "Add :WinARMTCIEnabled bool false" "Payload/${APP_NAME}.app/Info.plist"
           fi && \
+          /usr/libexec/PlistBuddy -c "Set :WinARMTCGMode $TCG_MODE" "Payload/${APP_NAME}.app/Info.plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :WinARMTCGMode string $TCG_MODE" "Payload/${APP_NAME}.app/Info.plist" && \
           plutil -lint "Payload/${APP_NAME}.app/Info.plist" && \
           xattr -cr "Payload/${APP_NAME}.app" && \
           if [ -d "Payload/${APP_NAME}.app/Frameworks" ]; then
@@ -354,7 +448,7 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: WinARM iOS Build (${{ github.sha }})
           body: |
-            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, ${{ env.ENABLE_TCI == '1' && '**NO-JIT TCI interpreter** — runs without StikDebug/JIT!' || 'TCG JIT + iOS 26 TXM `brk #0x69`' }}), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), verified `nm -gU` exports for all 22 QEMU/bridge/audio symbols, `Documents/last_boot.log` diagnostics, ISO conflict protection, and EDK2 ARM64 UEFI firmware.
+            Automated **WinARM.ipa** build with QEMU 10.0.12 (`aarch64-softmmu`, TCG mode: **`${{ env.TCG_MODE }}`** — `tcti` is UTM SE's fast NO-JIT threaded SIMD interpreter without StikDebug!), **Metal 3D stack** (ANGLE + libepoxy + Vulkan-Loader + MoltenVK + DXMT + `virglrenderer` Venus/Neptune in thread mode), all 10 `pc-bios` ROMs + `-L Firmware`, verified `nm -gU` exports for all 22 symbols, automated QCOW2/ISO/XML/QKeyCode tests, dirty-frame Metal rendering, fixed double-letter keyboard sender, and `Documents/last_boot.log` crash diagnostics.
             Guest 3D drivers: **`ios_gpu_drivers_arm64.iso`** (attached alongside in this release).
             Entitlements: `increased-memory-limit`, `extended-virtual-addressing`, `network.client`.
           files: ios-app/WinARM.ipa

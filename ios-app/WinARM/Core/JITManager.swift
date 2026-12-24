@@ -4,6 +4,7 @@ import Combine
 enum JITStatus: Equatable {
     case active
     case txmReady
+    case tctiNoJIT
     case tciNoJIT
     case unavailable
 
@@ -11,6 +12,7 @@ enum JITStatus: Equatable {
         switch self {
         case .active: return "JIT Активен"
         case .txmReady: return "TXM + Отладчик готов"
+        case .tctiNoJIT: return "Без JIT (TCTI Ускоренный) — готов"
         case .tciNoJIT: return "Без JIT (TCI) — готов к запуску"
         case .unavailable: return "JIT не активирован"
         }
@@ -20,6 +22,7 @@ enum JITStatus: Equatable {
         switch self {
         case .active: return "JIT ON"
         case .txmReady: return "TXM READY"
+        case .tctiNoJIT: return "NO-JIT TCTI"
         case .tciNoJIT: return "NO-JIT TCI"
         case .unavailable: return "JIT OFF"
         }
@@ -29,6 +32,7 @@ enum JITStatus: Equatable {
 @MainActor
 final class JITManager: ObservableObject {
     @Published private(set) var status: JITStatus = .unavailable
+    @Published private(set) var tcgMode: String = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCGMode") as? String) ?? ((Bundle.main.object(forInfoDictionaryKey: "WinARMTCIEnabled") as? Bool) == true ? "tci" : "jit")
     @Published private(set) var isTCIBuild: Bool = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCIEnabled") as? Bool) ?? false
     @Published private(set) var csDebugged: Bool = false
     @Published private(set) var pTraced: Bool = false
@@ -53,6 +57,7 @@ final class JITManager: ObservableObject {
 
     func refresh() {
         isTCIBuild = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCIEnabled") as? Bool) ?? false
+        tcgMode = (Bundle.main.object(forInfoDictionaryKey: "WinARMTCGMode") as? String) ?? (isTCIBuild ? "tci" : "jit")
         let probe = winarm_probe_jit_and_memory()
         csDebugged = probe.cs_debugged
         pTraced = probe.p_traced
@@ -61,7 +66,11 @@ final class JITManager: ObservableObject {
         physicalRAMMB = Int(probe.physical_memory_bytes / (1024 * 1024))
         availableRAMMB = Int(probe.available_memory_bytes / (1024 * 1024))
 
-        if isTCIBuild {
+        if tcgMode == "tcti" {
+            status = .tctiNoJIT
+            return
+        }
+        if isTCIBuild || tcgMode == "tci" {
             status = .tciNoJIT
             return
         }

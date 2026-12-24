@@ -1,37 +1,39 @@
 import Foundation
+import os
 
-/// Single-producer / single-consumer lock-free float32 interleaved stereo ring buffer.
+/// Low-overhead stereo float32 ring buffer synchronized with os_unfair_lock
+/// (safe for real-time AVAudioSourceNode render callback without ObjC NSLock overhead).
 final class AudioRingBuffer {
     private let capacityFrames: Int
     private let channels: Int = 2
     private var storage: [Float]
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
 
-    init(capacityFrames: Int = 16384) {
+    init(capacityFrames: Int = 24576) {
         self.capacityFrames = capacityFrames
         self.storage = [Float](repeating: 0, count: capacityFrames * 2)
     }
 
     func pushInterleaved(leftRight: UnsafePointer<Float>, frames: Int) {
         guard frames > 0 else { return }
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         let avail = capacityFrames - (writeIndex - readIndex)
-        let toWrite = min(frames, avail)
+        let toWrite = min(frames, max(0, avail))
         for i in 0..<toWrite {
             let slot = ((writeIndex + i) % capacityFrames) * channels
             storage[slot] = leftRight[i * 2]
             storage[slot + 1] = leftRight[i * 2 + 1]
         }
         writeIndex += toWrite
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func pop(into left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) -> Int {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         let available = writeIndex - readIndex
-        let toRead = min(frames, available)
+        let toRead = min(frames, max(0, available))
         for i in 0..<toRead {
             let slot = ((readIndex + i) % capacityFrames) * channels
             left[i] = storage[slot]
@@ -48,14 +50,14 @@ final class AudioRingBuffer {
             readIndex = 0
             writeIndex = 0
         }
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
         return toRead
     }
 
     func clear() {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         readIndex = 0
         writeIndex = 0
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 }

@@ -36,12 +36,40 @@ static void boot_log_hex(const char *prefix, uintptr_t val) {
     (void)write(fd, buf, p);
 }
 
+static void boot_log_dec(int fd, int val) {
+    char num[24];
+    int idx = 0;
+    unsigned int u;
+    if (val < 0) {
+        (void)write(fd, "-", 1);
+        u = (unsigned int)(-(val + 1)) + 1U;
+    } else {
+        u = (unsigned int)val;
+    }
+    if (u == 0) {
+        (void)write(fd, "0", 1);
+        return;
+    }
+    while (u > 0 && idx < 24) {
+        num[idx++] = (char)('0' + (u % 10));
+        u /= 10;
+    }
+    for (int i = idx - 1; i >= 0; i--) {
+        (void)write(fd, &num[i], 1);
+    }
+}
+
 static void winarm_signal_handler(int sig, siginfo_t *info, void *uap) {
     (void)uap;
     int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
-    char msg[64];
-    int n = snprintf(msg, sizeof(msg), "\n!!! FATAL SIGNAL %d (code=%d) !!!\n", sig, info ? info->si_code : -1);
-    if (n > 0) (void)write(fd, msg, (size_t)n);
+    const char *p1 = "\n!!! FATAL SIGNAL ";
+    (void)write(fd, p1, strlen(p1));
+    boot_log_dec(fd, sig);
+    const char *p2 = " (code=";
+    (void)write(fd, p2, strlen(p2));
+    boot_log_dec(fd, info ? info->si_code : -1);
+    const char *p3 = ") !!!\n";
+    (void)write(fd, p3, strlen(p3));
     if (info) {
         boot_log_hex("  fault_addr=", (uintptr_t)info->si_addr);
     }
@@ -68,14 +96,15 @@ static void winarm_atexit_logger(void) {
 }
 
 static void winarm_objc_exception_logger(NSException *ex) {
-    char buf[512];
+    char buf[4096];
     int n = snprintf(buf, sizeof(buf), "\n!!! OBJC EXCEPTION: %s : %s !!!\n%s\n",
                      ex.name.UTF8String ?: "?",
                      ex.reason.UTF8String ?: "?",
                      ex.callStackSymbols.description.UTF8String ?: "?");
     if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
         int fd = gBootLogFd >= 0 ? gBootLogFd : STDERR_FILENO;
-        (void)write(fd, buf, (size_t)n);
+        (void)write(fd, buf, len);
         fsync(fd);
     }
 }
@@ -163,6 +192,9 @@ static BOOL gWinARMHasRunQEMUOnce = NO;
 @end
 
 static void trampoline_display_switch(void *ctx, int width, int height) {
+    if (gBootLogFd >= 0) {
+        fprintf(stderr, "[display] guest resolution -> %dx%d\n", width, height);
+    }
     WinARMQEMUBridgeHost *host = (__bridge WinARMQEMUBridgeHost *)ctx;
     WinARMDisplaySwitchBlock block = host.onDisplaySwitch;
     if (block) {
@@ -273,6 +305,10 @@ static void *qemu_pthread_trampoline(void *arg) {
 }
 
 @implementation WinARMQEMUBridgeHost
+
++ (BOOL)hasRunQEMUInCurrentProcess {
+    return gWinARMHasRunQEMUOnce;
+}
 
 - (void)configure3DEnvironment {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -439,8 +475,9 @@ static void *qemu_pthread_trampoline(void *arg) {
             setvbuf(stderr, NULL, _IONBF, 0);
             setvbuf(stdout, NULL, _IONBF, 0);
             BOOL tci = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"WinARMTCIEnabled"] boolValue];
-            fprintf(stderr, "=== WinARM Boot Log v2 (TCI_NO_JIT=%d, 3D=%d, argc=%lu) ===\n",
-                    tci ? 1 : 0, _pendingEnable3D ? 1 : 0, (unsigned long)_pendingArgs.count);
+            NSString *tcgMode = [NSBundle.mainBundle objectForInfoDictionaryKey:@"WinARMTCGMode"] ?: (tci ? @"tci" : @"jit");
+            fprintf(stderr, "=== WinARM Boot Log v3 (TCG_MODE=%s, NO_JIT=%d, 3D=%d, argc=%lu) ===\n",
+                    tcgMode.UTF8String, tci ? 1 : 0, _pendingEnable3D ? 1 : 0, (unsigned long)_pendingArgs.count);
             for (NSString *a in _pendingArgs) {
                 fprintf(stderr, "  arg: %s\n", a.UTF8String);
             }

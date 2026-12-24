@@ -53,13 +53,22 @@ final class MetalFramebuffer {
     private var cursorVisible: Bool = false
     private var cursorImageDirty: Bool = false
 
-    // Telemetry
+    // Telemetry & dirty-frame gate (skips redundant Metal passes when screen is static, saving heat/battery)
     private var updatesThisSec: Int = 0
     private var presentedThisSec: Int = 0
     private var totalUpdates: Int = 0
+    private var needsPresent: Bool = true
+    private var forcePresentCount: Int = 2
 
     // Callback to release QEMU's graphic_hw_gl_block once Metal finishes presenting
     var onGLFramePresented: (() -> Void)?
+
+    func requestRedraw(frames: Int = 2) {
+        lock.lock()
+        forcePresentCount = max(forcePresentCount, frames)
+        needsPresent = true
+        lock.unlock()
+    }
 
     func resize(width newW: Int, height newH: Int) {
         guard newW > 0, newH > 0 else { return }
@@ -69,6 +78,8 @@ final class MetalFramebuffer {
         stagingBGRA = Data(count: newW * newH * 4)
         fullDirty = true
         dirtyRect = (0, 0, newW, newH)
+        needsPresent = true
+        forcePresentCount = max(forcePresentCount, 2)
         lock.unlock()
     }
 
@@ -108,6 +119,7 @@ final class MetalFramebuffer {
             if nativeMetalTexture == nil && nativeIOSurface == nil {
                 activeBackend = .software2D
             }
+            needsPresent = true
             updatesThisSec += 1
             totalUpdates += 1
         }
@@ -133,10 +145,13 @@ final class MetalFramebuffer {
             width = nativeCropW
             height = nativeCropH
             activeBackend = .metalZeroCopy
+            needsPresent = true
+            forcePresentCount = max(forcePresentCount, 2)
             updatesThisSec += 1
             totalUpdates += 1
         } else {
             activeBackend = .software2D
+            needsPresent = true
         }
         lock.unlock()
     }
@@ -160,10 +175,13 @@ final class MetalFramebuffer {
             width = nativeCropW
             height = nativeCropH
             activeBackend = .iosurfaceZeroCopy
+            needsPresent = true
+            forcePresentCount = max(forcePresentCount, 2)
             updatesThisSec += 1
             totalUpdates += 1
         } else {
             activeBackend = .software2D
+            needsPresent = true
         }
         lock.unlock()
     }
@@ -171,6 +189,7 @@ final class MetalFramebuffer {
     func markGLUpdate() {
         lock.lock()
         pendingGLComplete = true
+        needsPresent = true
         updatesThisSec += 1
         totalUpdates += 1
         lock.unlock()
@@ -183,6 +202,8 @@ final class MetalFramebuffer {
         if width > 0 && height > 0 {
             dirtyRect = (0, 0, width, height)
         }
+        needsPresent = true
+        forcePresentCount = max(forcePresentCount, 2)
         lock.unlock()
     }
 
@@ -195,14 +216,18 @@ final class MetalFramebuffer {
         cursorHotY = hotY
         cursorPixels = Data(bytes: argbData, count: w * h * 4)
         cursorImageDirty = true
+        needsPresent = true
         lock.unlock()
     }
 
     func moveCursor(x: Int, y: Int, visible: Bool) {
         lock.lock()
-        cursorX = x
-        cursorY = y
-        cursorVisible = visible
+        if cursorX != x || cursorY != y || cursorVisible != visible {
+            cursorX = x
+            cursorY = y
+            cursorVisible = visible
+            needsPresent = true
+        }
         lock.unlock()
     }
 
@@ -240,6 +265,13 @@ final class MetalFramebuffer {
         let uvRect: SIMD4<Float>
         let cursorRect: (x: Int, y: Int, w: Int, h: Int, visible: Bool)
         let shouldSignalGLDone: Bool
+        let shouldDraw: Bool
+    }
+
+    func shouldRenderNow() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return needsPresent || forcePresentCount > 0 || pendingGLComplete
     }
 
     func prepareFrame(device: MTLDevice,
@@ -251,6 +283,11 @@ final class MetalFramebuffer {
 
         let signalGL = pendingGLComplete
         pendingGLComplete = false
+        let doDraw = needsPresent || forcePresentCount > 0 || signalGL
+        needsPresent = false
+        if forcePresentCount > 0 {
+            forcePresentCount -= 1
+        }
 
         // Update hardware cursor texture if dirty
         if cursorImageDirty && cursorW > 0 && cursorH > 0 {
@@ -294,7 +331,8 @@ final class MetalFramebuffer {
                 fbSize: (nativeCropW, nativeCropH),
                 uvRect: SIMD4<Float>(u0, v0, uW, vH),
                 cursorRect: curInfo,
-                shouldSignalGLDone: signalGL
+                shouldSignalGLDone: signalGL,
+                shouldDraw: doDraw
             )
         }
 
@@ -328,7 +366,8 @@ final class MetalFramebuffer {
                     fbSize: (nativeCropW, nativeCropH),
                     uvRect: SIMD4<Float>(u0, v0, uW, vH),
                     cursorRect: curInfo,
-                    shouldSignalGLDone: signalGL
+                    shouldSignalGLDone: signalGL,
+                    shouldDraw: doDraw
                 )
             }
         }
@@ -368,7 +407,8 @@ final class MetalFramebuffer {
             fbSize: (width, height),
             uvRect: SIMD4<Float>(0, 0, 1, 1),
             cursorRect: curInfo,
-            shouldSignalGLDone: signalGL
+            shouldSignalGLDone: signalGL,
+            shouldDraw: doDraw
         )
     }
 }
@@ -423,6 +463,7 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
     @objc private func handleEnterForeground() {
         isPausedForBackground = false
         attachedView?.isPaused = false
+        framebuffer.requestRedraw(frames: 3)
     }
 
     @objc private func handleMemoryWarning() {
@@ -483,18 +524,18 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
         cursorPipeline = try? dev.makeRenderPipelineState(descriptor: cpd)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        framebuffer.requestRedraw(frames: 3)
+    }
 
     func draw(in view: MTKView) {
         if isPausedForBackground { return }
+        // Fast exit when neither guest framebuffer nor cursor changed: saves massive thermal/GPU budget on A19 Pro.
+        if !framebuffer.shouldRenderNow() { return }
         guard let dev = device,
               let queue = commandQueue,
               let fb2D = fb2DPipeline,
-              let fb3D = fb3DPipeline,
-              let rpd = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
-              let cmdBuf = queue.makeCommandBuffer(),
-              let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+              let fb3D = fb3DPipeline else {
             return
         }
 
@@ -504,6 +545,21 @@ final class MetalDisplayCoordinator: NSObject, MTKViewDelegate {
             ioSurfaceTexture: &ioSurfaceTexture,
             cursorTexture: &cursorTexture
         )
+        if frame.texture == nil && !frame.cursorRect.visible {
+            if frame.shouldSignalGLDone {
+                framebuffer.onGLFramePresented?()
+            }
+            return
+        }
+        guard let rpd = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable,
+              let cmdBuf = queue.makeCommandBuffer(),
+              let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+            if frame.shouldSignalGLDone {
+                framebuffer.onGLFramePresented?()
+            }
+            return
+        }
 
         let vw = max(1.0, Float(view.drawableSize.width))
         let vh = max(1.0, Float(view.drawableSize.height))

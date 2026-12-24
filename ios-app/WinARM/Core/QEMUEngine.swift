@@ -143,19 +143,19 @@ final class QEMUEngine: ObservableObject {
             ])
         }
 
-        // Reserve extra Jetsam headroom when 3D hostmem/Metal caches are active
+        // Reserve extra Jetsam headroom when 3D hostmem/Metal caches or TCTI TB cache are active
+        let tbCap = jit.tcgMode == "tcti" ? 384 : (jit.isTCIBuild ? 256 : 1024)
+        let effectiveTBSize = max(128, min(tbCap, vm.tbSizeMB))
         let hostmemReserveMB = vm.displayMode.is3D ? max(128, min(512, vm.gpuHostmemMB)) : 0
-        let budget = max(1024, jit.recommendedMaxVMRAMMB - (vm.displayMode.is3D ? min(hostmemReserveMB, 256) : 0))
+        let tbReserveMB = max(0, effectiveTBSize - 128)
+        let budget = max(1024, jit.recommendedMaxVMRAMMB - (vm.displayMode.is3D ? min(hostmemReserveMB, 256) : 0) - (jit.isTCIBuild ? tbReserveMB / 2 : 0))
         let safeRAMMB = min(vm.ramMB, budget)
         if safeRAMMB < vm.ramMB {
-            appendLog("RAM ограничена до \(safeRAMMB) MB (резерв под Jetsam/Metal 3D, доступно \(jit.availableRAMMB) MB).")
+            appendLog("RAM ограничена до \(safeRAMMB) MB (резерв под Jetsam/TB/Metal, доступно \(jit.availableRAMMB) MB).")
         }
 
-        let effectiveTBSize = jit.isTCIBuild
-            ? max(128, min(256, vm.tbSizeMB))
-            : max(128, min(1024, vm.tbSizeMB))
-        if jit.isTCIBuild && vm.tbSizeMB > 256 {
-            appendLog("TCI (без JIT): TB-кэш ограничен до \(effectiveTBSize) MB для защиты от Jetsam.")
+        if jit.isTCIBuild && vm.tbSizeMB > tbCap {
+            appendLog("\(jit.status.shortLabel): TB-кэш ограничен до \(effectiveTBSize) MB для защиты от Jetsam.")
         }
 
         var args: [String] = [
@@ -171,6 +171,7 @@ final class QEMUEngine: ObservableObject {
             "-nodefaults",
             "-M", "virt,highmem=on,gic-version=3",
             "-accel", "tcg,thread=multi,tb-size=\(effectiveTBSize)",
+            "-boot", "menu=on,splash-time=3000",
             "-cpu", vm.cpuProfile.rawValue,
             "-smp", "cpus=\(max(1, min(6, vm.cpuCores))),sockets=1,cores=\(max(1, min(6, vm.cpuCores))),threads=1",
             "-m", "\(safeRAMMB)M",
@@ -221,12 +222,14 @@ final class QEMUEngine: ObservableObject {
             args += ["-device", "ramfb"]
         }
 
-        // Bootable disk
+        // Bootable disk (tuned QCOW2 L2/refcount cache + unmap keeps Windows Setup fast and compact)
         let fmtStr = vm.diskFormat == .qcow2 ? "qcow2" : "raw"
         let bootIndexDisk = vm.bootFromISOFirst ? 2 : 1
-        args += [
-            "-drive", "if=none,id=hd0,file=\(diskURL.path),format=\(fmtStr),cache=writeback,aio=threads",
-        ]
+        var diskOpts = "if=none,id=hd0,file=\(diskURL.path),format=\(fmtStr),cache=writeback,aio=threads"
+        if vm.diskFormat == .qcow2 {
+            diskOpts += ",l2-cache-size=4M,refcount-cache-size=1M,discard=unmap,detect-zeroes=unmap"
+        }
+        args += ["-drive", diskOpts]
         if vm.storageBus == .virtioBlk {
             args += ["-device", "virtio-blk-pci,drive=hd0,bootindex=\(bootIndexDisk)"]
         } else {

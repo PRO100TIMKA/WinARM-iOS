@@ -55,6 +55,7 @@ typedef void (^WinARMHMPResponseBlock)(uint64_t requestId, NSString *response);
 @property (nonatomic, readonly) BOOL hasMoltenVKICD;
 @property (nonatomic, readonly, nullable) NSString *lastLoadError;
 
++ (BOOL)hasRunQEMUInCurrentProcess;
 - (BOOL)loadQEMULibraryIfNeeded;
 - (BOOL)startWithArguments:(NSArray<NSString *> *)arguments
                  targetFPS:(int)targetFPS

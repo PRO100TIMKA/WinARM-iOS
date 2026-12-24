@@ -11,12 +11,25 @@ struct HomeView: View {
     @State private var showLastLog = false
     @State private var editingVM: VMConfig? = nil
     @State private var runningVM: VMConfig? = nil
+    @State private var deletingVM: VMConfig? = nil
+    @State private var showRestartHint = false
 
     var body: some View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 14) {
                     jitBanner
+                    if showRestartHint {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                .foregroundColor(WinARMTheme.warn)
+                            Text("QEMU уже запускалась в этой сессии. Перед повторным запуском ВМ полностью закройте и заново откройте WinARM.")
+                                .font(.caption)
+                                .foregroundColor(.white)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .glassCard()
+                    }
                     quickActions
                     vmListSection
                     Button {
@@ -64,6 +77,22 @@ struct HomeView: View {
             .onAppear {
                 jit.refresh()
                 images.scanLocalImages()
+                showRestartHint = WinARMQEMUBridgeHost.hasRunQEMUInCurrentProcess()
+            }
+            .confirmationDialog(
+                "Удалить виртуальную машину?",
+                isPresented: Binding(get: { deletingVM != nil }, set: { if !$0 { deletingVM = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Удалить безвозвратно", role: .destructive) {
+                    if let target = deletingVM {
+                        store.delete(target)
+                    }
+                    deletingVM = nil
+                }
+                Button("Отмена", role: .cancel) { deletingVM = nil }
+            } message: {
+                Text("Виртуальный диск \(deletingVM?.name ?? "") будет удалён из Documents/VMs/.")
             }
         }
     }
@@ -187,7 +216,11 @@ struct HomeView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    runningVM = vm
+                    if WinARMQEMUBridgeHost.hasRunQEMUInCurrentProcess() {
+                        showRestartHint = true
+                    } else {
+                        runningVM = vm
+                    }
                 } label: {
                     Label("Запустить", systemImage: "play.fill")
                         .font(.subheadline.bold())
@@ -209,7 +242,7 @@ struct HomeView: View {
                 }
 
                 Button(role: .destructive) {
-                    store.delete(vm)
+                    deletingVM = vm
                 } label: {
                     Image(systemName: "trash")
                         .padding(10)
@@ -224,7 +257,7 @@ struct HomeView: View {
 
     private var jitColor: Color {
         switch jit.status {
-        case .active, .tciNoJIT: return WinARMTheme.ok
+        case .active, .tctiNoJIT, .tciNoJIT: return WinARMTheme.ok
         case .txmReady: return WinARMTheme.accent
         case .unavailable: return WinARMTheme.warn
         }

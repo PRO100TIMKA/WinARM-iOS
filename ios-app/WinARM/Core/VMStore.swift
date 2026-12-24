@@ -70,25 +70,44 @@ final class VMStore: ObservableObject {
     }
 
     func createVMWithDisk(_ config: VMConfig) async throws -> VMConfig {
+        let freeBytes = Self.availableDiskBytes()
+        if freeBytes > 0 && freeBytes < 512 * 1024 * 1024 {
+            throw NSError(domain: "WinARM", code: 30, userInfo: [
+                NSLocalizedDescriptionKey: "Недостаточно свободного места на iPhone (< 512 МБ). Освободите место в «Файлах» или настройках iOS."
+            ])
+        }
+
         var vm = config
         vm.diskFileName = vm.diskFormat == .qcow2 ? "disk.qcow2" : "disk.raw"
         let dir = vmDirectory(for: vm)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let diskPath = diskURL(for: vm)
-        let sizeBytes = UInt64(max(8, vm.diskSizeGB)) * 1024 * 1024 * 1024
-        let fmt = vm.diskFormat
-        try await Task.detached(priority: .userInitiated) {
-            if fmt == .qcow2 {
-                try QCOW2Builder.createEmptyQCOW2(at: diskPath, virtualSizeBytes: sizeBytes)
-            } else {
-                try QCOW2Builder.createSparseRAW(at: diskPath, sizeBytes: sizeBytes)
-            }
-        }.value
+        do {
+            let diskPath = diskURL(for: vm)
+            let sizeBytes = UInt64(max(8, vm.diskSizeGB)) * 1024 * 1024 * 1024
+            let fmt = vm.diskFormat
+            try await Task.detached(priority: .userInitiated) {
+                if fmt == .qcow2 {
+                    try QCOW2Builder.createEmptyQCOW2(at: diskPath, virtualSizeBytes: sizeBytes)
+                } else {
+                    try QCOW2Builder.createSparseRAW(at: diskPath, sizeBytes: sizeBytes)
+                }
+            }.value
 
-        try ensureEFIVars(for: vm)
-        try save(vm)
-        return vm
+            try ensureEFIVars(for: vm)
+            try save(vm)
+            return vm
+        } catch {
+            // Roll back partial/corrupted container directory on failure
+            try? fm.removeItem(at: dir)
+            throw error
+        }
+    }
+
+    nonisolated static func availableDiskBytes() -> Int64 {
+        let vals = try? documentsURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return vals?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
     func ensureUEFICodeFD() throws -> URL {

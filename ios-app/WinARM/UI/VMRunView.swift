@@ -139,6 +139,9 @@ struct VMRunView: View {
                     images.scanLocalImages()
                     showISOSwap = true
                 }
+                barBtn("CD Key", icon: "return") {
+                    engine.input.sendBootCDKeys()
+                }
                 barBtn("Лог", icon: "terminal", active: showLogs) {
                     withAnimation { showLogs.toggle() }
                 }

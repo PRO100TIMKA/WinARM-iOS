@@ -24,7 +24,7 @@ struct JITGuideSheet: View {
                         diagRow("CS_DEBUGGED", jit.csDebugged ? "YES" : "NO")
                         diagRow("P_TRACED (отладчик)", jit.pTraced ? "YES" : "NO")
                         diagRow("cs_flags", jit.csFlagsHex)
-                        diagRow("Режим iOS", jit.isTCIBuild ? "Без JIT (QEMU TCI интерпретатор)" : (jit.isIOS26Plus ? "iOS 26+ (TXM brk #0x69)" : "iOS 16–25 (Classic CS_DEBUGGED)"))
+                        diagRow("Режим iOS", jit.tcgMode == "tcti" ? "Без JIT (AArch64 TCTI — движок UTM SE)" : (jit.isTCIBuild ? "Без JIT (QEMU TCI интерпретатор)" : (jit.isIOS26Plus ? "iOS 26+ (TXM brk #0x69)" : "iOS 16–25 (Classic CS_DEBUGGED)")))
                         diagRow("Лог последнего запуска", "Documents/last_boot.log")
                         diagRow("ОЗУ устройства", "\(jit.physicalRAMMB) MB")
                         diagRow("Доступно процессу (Jetsam)", "\(jit.availableRAMMB) MB")
@@ -68,9 +68,11 @@ struct JITGuideSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Честно о производительности и режиме без JIT")
                             .font(.subheadline.bold())
-                        Text(jit.isTCIBuild
-                             ? "Эта сборка собрана с QEMU TCI (--enable-tcg-interpreter): она не использует PROT_EXEC / brk #0x69 и запускается без StikDebug и LocalDevVPN. Скорость интерпретатора ниже нативного JIT примерно в 5–15×, поэтому загрузка Windows 11 занимает заметно больше времени, зато приложение не вылетает из-за отсутствия JIT."
-                             : "Без JIT нативная сборка QEMU TCG не может выполнять динамически сгенерированный код и закрывается iOS. Для максимальной скорости активируйте JIT через StikDebug + LocalDevVPN.")
+                        Text(jit.tcgMode == "tcti"
+                             ? "Эта сборка использует AArch64 TCTI (--enable-tcg-threaded-interpreter, как в UTM SE): потоковые нативные ARM64-гаджеты с NEON/SIMD без PROT_EXEC и brk #0x69. Работает без StikDebug и заметно быстрее обычного TCI (примерно в 2–4×), хотя всё равно медленнее нативного JIT."
+                             : (jit.isTCIBuild
+                                ? "Эта сборка собрана с QEMU TCI (--enable-tcg-interpreter): работает без StikDebug и LocalDevVPN, без вылетов из-за отсутствия JIT."
+                                : "Без JIT нативная сборка QEMU TCG не может выполнять динамически сгенерированный код и закрывается iOS. Для максимальной скорости активируйте JIT через StikDebug + LocalDevVPN."))
                             .font(.caption)
                             .foregroundColor(WinARMTheme.textSecondary)
                     }
@@ -92,7 +94,7 @@ struct JITGuideSheet: View {
 
     private var statusColor: Color {
         switch jit.status {
-        case .active, .tciNoJIT: return WinARMTheme.ok
+        case .active, .tctiNoJIT, .tciNoJIT: return WinARMTheme.ok
         case .txmReady: return WinARMTheme.accent
         case .unavailable: return WinARMTheme.warn
         }
