@@ -59,6 +59,20 @@ def main() -> None:
         "    'wav':         'AudiodevWavOptions',\n    'winarmaudio': 'AudiodevGenericOptions' } }",
     )
 
+    # Wire AUDIODEV_DRIVER_WINARMAUDIO into both audio_create_pdos() and audio_get_pdo_in/out();
+    # otherwise -audiodev driver=winarmaudio hits abort() in audio/audio_template.h:394!
+    replace_once(
+        qemu_dir / "audio/audio.c",
+        "        CASE(WAV, wav, );\n\n    case AUDIODEV_DRIVER__MAX:",
+        "        CASE(WAV, wav, );\n        CASE(WINARMAUDIO, winarmaudio, );\n\n    case AUDIODEV_DRIVER__MAX:",
+    )
+
+    replace_once(
+        qemu_dir / "audio/audio_template.h",
+        "    case AUDIODEV_DRIVER_WAV:\n        return dev->u.wav.TYPE;\n",
+        "    case AUDIODEV_DRIVER_WAV:\n        return dev->u.wav.TYPE;\n    case AUDIODEV_DRIVER_WINARMAUDIO:\n        return dev->u.winarmaudio.TYPE;\n",
+    )
+
     # Force Darwin ld to pull ui_winarm_bridge.c.o and audio_winarmaudio.c.o out of libcommon.a
     # into libqemu-aarch64-softmmu.dylib (otherwise dlsym("winarm_set_callbacks") fails and
     # winarmaudio's type_init constructor never runs).
