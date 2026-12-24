@@ -128,17 +128,64 @@ final class SharedFolderServer: ObservableObject {
 
             let safeName = URL(fileURLWithPath: rawPath).lastPathComponent
             let fileURL = VMStore.sharedRootURL.appendingPathComponent(safeName)
+            var isDir: ObjCBool = false
             guard !safeName.hasPrefix("."),
-                  FileManager.default.fileExists(atPath: fileURL.path),
-                  let fileData = try? Data(contentsOf: fileURL) else {
+                  FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir),
+                  !isDir.boolValue,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+                  let fh = try? FileHandle(forReadingFrom: fileURL) else {
                 let body = Data("404 Not Found".utf8)
                 let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 self.send(conn, Data(hdr.utf8) + body)
                 return
             }
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"\(safeName)\"\r\nContent-Length: \(fileData.count)\r\nConnection: close\r\n\r\n"
-            self.send(conn, Data(hdr.utf8) + (method == "HEAD" ? Data() : fileData))
+            let escapedName = safeName.replacingOccurrences(of: "\"", with: "_")
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"\(escapedName)\"\r\nContent-Length: \(fileSize)\r\nConnection: close\r\n\r\n"
+            if method == "HEAD" {
+                try? fh.close()
+                self.send(conn, Data(hdr.utf8))
+                return
+            }
+            // Stream file in 256 KiB chunks so large ISOs in Documents/Shared never trigger Jetsam OOM.
+            conn.send(content: Data(hdr.utf8), completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    try? fh.close()
+                    conn.cancel()
+                    return
+                }
+                self?.streamFile(conn: conn, handle: fh)
+            })
         }
+    }
+
+    private func streamFile(conn: NWConnection, handle: FileHandle) {
+        queue.async { [weak self] in
+            let chunk = (try? handle.read(upToCount: 256 * 1024)) ?? Data()
+            if chunk.isEmpty {
+                try? handle.close()
+                conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+            conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    try? handle.close()
+                    conn.cancel()
+                    return
+                }
+                self?.streamFile(conn: conn, handle: handle)
+            })
+        }
+    }
+
+    private func escapeMarkup(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+         .replacingOccurrences(of: "<", with: "&lt;")
+         .replacingOccurrences(of: ">", with: "&gt;")
+         .replacingOccurrences(of: "\"", with: "&quot;")
+         .replacingOccurrences(of: "'", with: "&#39;")
     }
 
     private func send(_ conn: NWConnection, _ data: Data) {
@@ -158,7 +205,7 @@ final class SharedFolderServer: ObservableObject {
             let name = u.lastPathComponent
             let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
             let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            rows += "<li><a href=\"/\(enc)\">\(name)</a> <span>(\(ByteCountFormatter.string(fromByteCount: Int64(sz), countStyle: .file)))</span></li>"
+            rows += "<li><a href=\"/\(enc)\">\(escapeMarkup(name))</a> <span>(\(ByteCountFormatter.string(fromByteCount: Int64(sz), countStyle: .file)))</span></li>"
         }
         let html = "<!doctype html><html><head><meta charset='utf-8'><title>WinARM Shared Folder</title><style>body{font-family:Segoe UI,sans-serif;background:#111827;color:#f3f4f6;padding:24px}a{color:#60a5fa}li{margin:8px 0}</style></head><body><h2>WinARM Shared Folder (Documents/Shared)</h2><ul>\(rows.isEmpty ? "<li>Folder is empty</li>" : rows)</ul></body></html>"
         return Data(html.utf8)
@@ -173,7 +220,7 @@ final class SharedFolderServer: ObservableObject {
         var body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
         body += "<D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         for u in items {
-            let name = u.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? u.lastPathComponent
+            let name = escapeMarkup(u.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? u.lastPathComponent)
             let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             body += "<D:response><D:href>/\(name)</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(sz)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         }
